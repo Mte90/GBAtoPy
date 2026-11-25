@@ -36,7 +36,7 @@ Transpiler output:   /tmp/<romname>.py  (NEVER in project dir)
 |----------|---------|
 | [RUNBOOK.md](RUNBOOK.md) | Build, test, verify, debug commands — copy-pasteable |
 | [docs/hardware-reference.md](docs/hardware-reference.md) | CPU, display, memory map, PPU modes — single source of truth |
-| [docs/runtime-architecture.md](docs/runtime-architecture.md) | PPU scanline & DMA architecture, `_map_address()` |
+| [docs/runtime-architecture.md](docs/runtime-architecture.md) | PPU scanline & DMA architecture, `_map_address()`, Runtime Invariants |
 | [docs/apu-architecture.md](docs/apu-architecture.md) | APU channels, registers, mixer, threading, codegen integration |
 | [docs/how-debug.md](docs/how-debug.md) | Systematic debug workflow + known bug classes |
 | [docs/codegen-pitfalls.md](docs/codegen-pitfalls.md) | Documented codegen bug classes (see file for count) |
@@ -44,6 +44,7 @@ Transpiler output:   /tmp/<romname>.py  (NEVER in project dir)
 | [docs/reference/test-roms.md](docs/reference/test-roms.md) | Per-ROM pass/fail matrix |
 | [WORKPLAN.md](WORKPLAN.md) | Source of truth for pending work — read at session start |
 | [docs/ghidra-reference.md](docs/ghidra-reference.md) | Ghidra static analysis oracle — cross-validation workflow |
+| [docs/retrospective.md](docs/retrospective.md) | Consolidated lessons from debugging sessions — recurring failures, fixes, recurrence counts |
 
 ## Transpiler Output Requirements
 
@@ -71,21 +72,7 @@ The generated `.py` file must be:
 
 ## Runtime Invariants (DO NOT VIOLATE)
 
-Established after multi-session debugging. Violating reintroduces solved bugs. Full details in `docs/runtime-architecture.md` § "PPU Scanline & DMA Architecture".
-
-1. **Fallback interpreter = pure CPU executor.** `_interp_fallback` in `pipeline_cmd.rs` executes CPU instructions only — NEVER calls `step_scanline()`. Violating causes DMA double-stepping.
-   **Codegen:** the fallback interpreter budget for IWRAM code must NOT exceed `instr_per_scanline` — a large budget (e.g., 100000) blocks VBlank IRQ delivery by running too long without returning to the main loop.
-2. **Main loop is instruction-counted.** PPU advances one scanline per `instr_per_scanline` CPU instructions.
-   **Codegen:** the dispatch loop template must use the same per-scanline budget for IWRAM code as for ROM code. No special-casing IWRAM with a larger budget.
-3. **No step_scanline in memory reads.** `read_u16`/`read_u32`/`read_u64` must NEVER call `step_scanline()`.
-4. **HBlank/VBlank DMA = full-count burst on first trigger.** `hblank_fire()` and `vblank_fire()` call `_do_transfer()`, NOT `_do_transfer_single()`.
-5. **Per-scanline affine snapshots.** `step_scanline(capture_snapshot=True)` captures BG2PA/PB/PC/PD/X/Y BEFORE DMA fires. Fallback interpreter calls `step_scanline(capture_snapshot=False)`.
-6. **All memory regions must be zero-initialized at construction.** `memory.py` must use `[0] * SIZE` for VRAM, Palette RAM, OAM, IWRAM, EWRAM. Debug patterns like `[(i%256) for i in range(SIZE)]` left in production cause uninitialized tiles to decode to non-zero palette indices → black screens.
-   **Codegen:** must NOT emit pre-loading code that writes ROM-extracted data into VRAM/palette at init. The asset extractor's `is_valid_4bpp_tile` heuristic is too loose (accepts ARM code as tiles) — do not trust it. VRAM/palette start zeroed on real hardware.
-7. **All instruction/SWI dispatch tables must be single-source.** Two SWI dispatchers existed (cpu.py:_arm_swi with 4 handlers, arm7tdmi.py:swi_handler with 32). The fast-path CPU silently dropped CpuSet/CpuFastSet. There must be ONE dispatch table for SWI instructions, shared by both the fast-path and fallback interpreters.
-8. **PPU `forced_blank` must track DISPCNT bit 7 live.** `ppu.py` maintains `self.forced_blank` as the authoritative field; code that reads `self.dispcnt & 0x0080` uses a stale cached value (initialized to 0x0480 and never updated). This caused a GLOBAL white-screen regression — every ROM rendered blank. All forced-blank checks must read `self.forced_blank`, not `self.dispcnt`.
-9. **IRQ entry LR must include the T bit, and all PC-writing codegen paths must mask bit 0.** On ARM, bit 0 of a PC value is the Thumb (T) state flag. The IRQ entry LR must be `((registers[15] + 4) & 0xFFFFFFFF) | (1 if cpsr['t'] else 0)` so that `BX LR` restores the correct mode. Every codegen path that writes `registers[15]` from a memory load — LDM {PC}^ (exception return with S bit), LDM {PC} (ARM mode, no S bit), Thumb POP {PC}, shifted-register MOV PC — must mask with `& 0xFFFFFFFE` to strip the T bit before writing PC. Without this, exception returns produce odd PC addresses, crashing with IndexError. The audit script `scripts/audit_pc_masking.py` verifies all codegen paths are masked.
-   **Per-instruction IRQ return check:** `_deliver_irq` uses a lazy return mechanism — CPSR, mode, and R0-R3/R12 are restored only at scanline boundaries. When an IRQ handler runs as dispatched code and does `BX LR`, the next dispatch iteration runs with IRQ mode + handler's garbage registers. The transpiled dispatch loop must check `_irq_return_pc` after every instruction (after `func(registers, cpsr)`, after `_interp_fallback` returns, and in the ROM fallback path). The check is a no-op when `_irq_return_pc is None` (outside IRQ handling), so overhead is zero outside IRQ handling. All three execution paths must have this check: (a) dispatch table path (ROM handlers), (b) non-ROM fallback path (IWRAM handlers), (c) ROM fallback path. This fix eliminated all 11 timeouts and fixed irq_delay (+9 PASS in the full L3 sweep).
+The 9 runtime invariants are documented in [`docs/runtime-architecture.md`](docs/runtime-architecture.md) under the section "## Runtime Invariants (DO NOT VIOLATE)". Read that section before modifying PPU, DMA, memory, or IRQ handling.
 
 ## Non-Negotiable Rules
 
@@ -117,7 +104,7 @@ Established after multi-session debugging. Violating reintroduces solved bugs. F
 ### Debugging
 13. **Debug workflow** — modify generated Python first to verify a fix, then apply to Rust codegen.
 14. **Use built-in debug flags** — `--pc-trace=FILE`, `--trace-n=N`, `--max-instrs=N`. Do not inject `print(f"PC={...}")`. See [RUNBOOK.md](RUNBOOK.md) and `docs/how-debug.md`.
-15. **Goldens must be validated before comparison** — a golden screenshot <200B (typically 33 bytes) is a segfault artifact from mGBA, not a real golden. Always check `ls -la` on golden PNGs before running compare_screenshots.py. Correct mGBA headless setup: `export SDL_VIDEODRIVER=offscreen` + `export SDL_AUDIODRIVER=dummy` + `export LD_LIBRARY_PATH="$PROJECT_ROOT/mgba/build:$PROJECT_ROOT/mgba/build/sdl:$LD_LIBRARY_PATH"`. Do NOT use `SDL_VIDEODRIVER=dummy` (causes 33-byte segfault artifacts). Do NOT use `xvfb-run` alone (produces >200B but all-black blank goldens). `SDL_VIDEODRIVER=offscreen` is the only proven working backend for mGBA screenshot generation on a headless server.
+15. **Goldens must be validated before comparison** — validate **structurally, not by file size**: a golden must parse as a PNG of exactly **240×160**. The mGBA segfault artifact is a ~33-byte truncated capture, but a *valid* uniform frame is also tiny — `golden_redline_frame_60.png` is 199 B, reproduces byte-identically from a fresh capture, and is genuine. A byte-size threshold gives a false positive on it. `scripts/check/goldens_ok.sh` implements the structural check and is negative-tested (a synthetic 33 B artifact is flagged). Correct mGBA headless setup: `export SDL_VIDEODRIVER=offscreen` + `export SDL_AUDIODRIVER=dummy` + `export LD_LIBRARY_PATH="$PROJECT_ROOT/mgba/build:$PROJECT_ROOT/mgba/build/sdl:$LD_LIBRARY_PATH"`. Do NOT use `SDL_VIDEODRIVER=dummy` (causes 33-byte segfault artifacts). Do NOT use `xvfb-run` alone (produces >200B but all-black blank goldens). `SDL_VIDEODRIVER=offscreen` is the only proven working backend for mGBA screenshot generation on a headless server.
 17. **Debug probes must flush** — `print(..., flush=True)` BEFORE any `os._exit(0)`; the runtime exits hard, bypassing buffer flush.
 20. **Check known bug classes first** — consult the known bug classes in `docs/how-debug.md` (codegen, runtime, and Thumb-disassembler/codegen-mismatch classes). Run `python3 -m pytest crates/gbatopy-cli/assets/gba_runtime/tests/test_dispatch_audit.py` first.
 21. **Check dispatch table completeness** — NOP block bug may skip initialization code.
@@ -131,78 +118,49 @@ Established after multi-session debugging. Violating reintroduces solved bugs. F
 
 26a. **One code fix at a time on shared code** — when applying fixes to shared code (PPU rendering, CFG builder, codegen dispatch, memory subsystem, DMA), apply ONE fix, build, and run a canary regression test BEFORE applying the next fix. Never batch multiple shared-code fixes in one commit. If a regression appears, you must be able to isolate it to a single change. The F171 regression (pong/combo/start-delay) was caused by applying OAM bit position + palette rejection + determinism fixes simultaneously — isolation took 3 sessions instead of 1 git revert.
 
-### Autonomous Continuation
-27. **Work discovery loop** — when the todo list is empty, do NOT stop and do NOT ask the user what to do next. Instead, discover more work by following this loop:
-  1. Read `WORKPLAN.md` — find the next pending phase or task. Every `F<N>` entry is actionable work.
-  2. Read `docs/reference/test-roms.md` — find any ROM marked FAIL or SKIP. Each one is a task.
-  3. Run `python3 scripts/run_tests.py --level 3 --rom <name>` on a failing ROM to reproduce the issue.
-  4. Check `docs/roadmap.md` for unverified features, missing modes, or architecture debt.
-  5. Run `python3 -m pytest crates/gbatopy-cli/assets/gba_runtime/tests/` to find failing runtime tests.
-  6. Audit `docs/how-debug.md` "Known Bug Classes" — each unresolved class is a task.
-  7. Grep for `TODO`, `FIXME`, `unimplemented`, `stub`, `pass  #` in `crates/` and `crates/gbatopy-cli/assets/gba_runtime/` — each hit is a task.
-  8. Count codegen stubs: transpile a failing ROM and grep stderr for "unhandled" — every stub line is an instruction the codegen can't handle. `./target/release/gbatopy-cli pipeline --rom <rom-path> --output /tmp/<rom>.py 2>&1 | grep -c unhandled`. Every stub is a task.
-  9. If still no work found, run the full 91-ROM regression suite (`python3 scripts/run_tests.py --level 3`) and investigate every FAIL/SKIP.
-  Create a `todowrite` entry for each discovered gap, then resume execution. The session only ends when steps 1-9 yield zero new work.
-
-28. **Keep at least 3 pending todos** — at any work boundary, if fewer than 3 pending todos remain, run the work discovery loop (27) before continuing. Always have a visible backlog of upcoming work.
-
----
-
-## AI Orchestrator Operating Rules
-
-> Rules 29-40 govern how the orchestrator agent operates (context management, delegation, parallelization). They are not GBA project rules.
-
-### Context Management (Avoid Compaction Death Spirals)
-
-29. **DELEGATE ALL EXECUTION** — orchestrator NEVER runs: `cargo build`, `gbatopy transpile`, `python3 <rom>.py`, `python3 -m pytest`, or any command producing >2KB output. These ALWAYS go to a fixer/explorer subagent. Orchestrator only runs: `git status`/`diff`/`log`, `ls`, `wc -l`, `grep -c`, `head -5`, `tail -5`, and context tools (`ctx_reduce`/`ctx_memory`/`todowrite`/`aft_safety`). If you need a build or transpile result, dispatch a subagent and read only the final summary via `task_result`. Violating this rule is the #1 cause of compaction death spirals.
-
-30. **DROP AFTER EVERY EXTRACT** — after extracting info from any tool output, immediately call `ctx_reduce`. Pattern: read → extract → drop → act. Never: read → read → read → act → drop at end. After every 5th consecutive tool call, stop and drop all spent outputs before the next call.
-
-31. **ONE-DROP RULE** — if ANY tool output is dropped/compacted even once, STOP. Do NOT retry the same call. Delegate all subsequent build/verify/diagnose work to a fresh subagent. One drop = death spiral already started. Subagent results survive compaction better than bash output.
-
-32. **MEMORY UNDER 40** — deduplicate/merge/archive project memory at every work boundary (todo completion, session start, phase transition). Scan for: (1) duplicates → merge, (2) contradictions → resolve and archive one, (3) stale entries → archive. Every memory entry costs ~100 bytes on every turn — 80 entries = 8KB of permanent overhead.
-
-33. **SUBAGENT HANDOFF** — subagents stop at ~70% context, write a summary of progress to `/tmp/<task-name>-handoff.txt` (what was done, what remains, files modified with line numbers, exact next step), and return it as their final message. Orchestrator launches a fresh subagent with the handoff as starting context. Never let a subagent run until its context is fully saturated.
-
-### Parallelization
-34. **Always use subagents** — GBA-specific routing:
-  - Codebase recon → `@explorer` | External docs → `@librarian` | Architecture → `@oracle`
-  - Bounded implementation → `@fixer` | Image analysis → `@observer` | Git/lint/test → `@fast-generic`
-  - Track task IDs, reconcile on return, never block on a subagent.
-
-34a. **Parallel investigation is the default, not the exception** — when two or more problems need investigation (failing ROMs, codegen bugs, rendering issues, root-cause analysis), dispatch ALL of them as parallel subagent lanes in a SINGLE message. Do NOT serialize investigations one after another. Do NOT wait for one investigation to finish before launching the next. The orchestrator's operating premise is maximum parallelism: every independent problem gets its own subagent, fired simultaneously. Serializing investigations wastes wall-clock time and is a process error, not a style choice. If the problems are independent (no shared write scope), they MUST be dispatched in parallel. Only serialize when one investigation's result is a precondition for the next.
-
 ### ROM Failure Policy
 35. **ZERO-SKIP policy** — every ROM must PASS or FAIL, never SKIP. SKIP is forbidden. When a ROM would be skipped (timeout, OOM, missing golden), treat as FAIL and dispatch a subagent to root-cause and fix it.
 36. **Timeout analysis is mandatory** — when a ROM times out, do NOT mark SKIP or move on. Dispatch a parallel `@explorer` with `--pc-trace=FILE --trace-n=N` to capture the hang point, identify the loop address, decode surrounding instructions, report root cause + proposed fix. Common root causes: (a) missing IRQ delivery, (b) SIO/serial poll with no clock, (c) audio subsystem waiting on FIFO space, (d) infinite reset loop. File a todo before moving on.
 37. **Every FAIL/SKIP ROM gets a subagent** — do not batch-debug serially. Each failing ROM gets one `@explorer` in parallel. Each returns: (1) hang/spin address, (2) root cause category from `docs/how-debug.md`, (3) proposed fix with exact file + line, (4) verification command.
 
 ### Script Discipline
-38. **Script placement** — generic reusable scripts go in `scripts/` and MUST be documented in `scripts/README.md`. Ad-hoc, one-off, or debug scripts go in `/tmp/`. Never create temporary scripts in the project root or `scripts/` without adding them to the README.
+38. **Script placement** — generic reusable scripts go in `scripts/` and MUST be documented in `scripts/README.md`. Ad-hoc, one-off, or debug scripts go in `/tmp/gbatopy/`. Never create temporary scripts in the project root or `scripts/` without adding them to the README.
 
-### Workflow Improvement (Commit-Gated Friction Analysis)
+## Resource Discipline (the host crashes otherwise)
 
-39. **Friction analysis at every commit** — BEFORE creating any commit, run a friction analysis on the work that led to it. For each friction point encountered this cycle (fabricated subagent results, stale docs, invalid goldens, missing baselines, repeated manual steps, wrong CLI flags, silent fallbacks), record a concrete speedup entry in `docs/WORKFLOW_SPEEDUPS_<YYYY-MM-DD>.md` with: ID, title, problem it kills, effort estimate, ROI. This is NOT optional — a commit without a friction analysis checkpoint is incomplete. The analysis lives in the repo, not chat, so a session dying right after the commit does not lose it.
+**`/tmp` is tmpfs — it is RAM.** Debug traces are the biggest memory consumers this project produces, and unrotated trace files have crashed the host (opencode+tmux dies, and running sweeps are killed mid-run). These rules are not style preferences.
 
-40. **Implement P0 speedups before resuming feature work** — after the friction analysis, if any P0 speedup item (≤2hr effort, prevents a failure mode observed this cycle) is unimplemented, implement it BEFORE moving to the next feature/bug work. The session does not end while unimplemented P0 speedups remain from the current commit's friction analysis. A friction point observed twice across sessions becomes a structural fix (script, lint rule, or AGENTS.md rule), not a repeated manual workaround — promote it per global §17.
+39. **Scratch lives in `/tmp/gbatopy/`** — every transpiled copy, probe, trace, screenshot and log goes there (or a per-lane subfolder `/tmp/gbatopy/<lane>/`), never in `/tmp` root and never in the project directory. Clean the lane's folder when its work unit ends: `rm -rf /tmp/gbatopy/<lane>`.
+40. **Bound every trace.** `--pc-trace`, `--trace-n`, `gdb_trace.py --steps/--break-count`, and any stderr redirect from a transpile must be bounded, and no scratch file may exceed ~50 MB. A 300 MB PC trace is a bug in the invocation, not a big ROM. When a lane needs more detail, raise the *observation* quality (a targeted `--break`/`--peek`) rather than the volume.
+41. **Preflight before sweeps and parallel runs.** Run `scripts/check/preflight_resources.sh` first; it refuses when swap is nearly exhausted or tmpfs is nearly full, and it warns when **3+ opencode instances** are resident or `opencode.log` has grown past 100 MiB. Both warnings matter: the kernel's OOM killer takes the **largest resident process** when a sweep's forkserver children push swap over, and that process is opencode — which is how this session's host has died. Close idle `opencode --continue` sessions before a `--parallel 4` sweep, and truncate the log (`truncate -s 0 ~/.local/share/opencode/log/opencode.log`) when it is large; it grows about 70 MiB/day and is never rotated. `python3 scripts/run_tests.py --parallel 4` spawns 4 workers plus forkserver children on top of whatever agent instances are running — check before, not after.
+42. **Long commands must survive a session SIGHUP.** Anything over ~2 minutes runs detached with a log (`setsid nohup <cmd> > /tmp/gbatopy/<lane>/run.log 2>&1 &`) and is polled; a foreground `wait: true` call dies with this session and loses its output. Never leave an orphaned sweep running while launching another — check with `pgrep -f run_tests.py` first.
 
-### Autonomous Continuation Enforcement
+## Session Discipline
 
-> Rules 41-46 are MECHANICAL rules, not guidelines. They have explicit violation signals. The operational checklist form is in `RUNBOOK.md` § "Orchestrator Decision Flow" — run that checklist at every work boundary. These rules exist because rules 27-28 were being ignored in practice.
+1. **Keep working while work exists.** While `WORKPLAN.md` has any task not COMPLETED/CANCELLED, keep dispatching, building, measuring and committing — do not stop, do not summarise-and-wait, do not ask whether to continue.
+0. **The human is not a dependency — work autonomously, forever, in a loop.** The user
+   is not watching and will not answer. Never ask whether to continue, never report status
+   and stop, never wait for approval on a codegen/runtime/doc/verification change. The loop
+   is: pick the highest-value open item -> do it -> verify it -> commit it -> update
+   `WORKPLAN.md` -> pick the next one. When `WORKPLAN.md` empties, run discovery
+   and refill it, then keep going. The only valid stops are a destructive action needing
+   confirmation, or a genuine ambiguity that changes *what* gets built — and even then,
+   state the assumption, take the reversible option, and continue. An unattended session
+   must never end with the backlog non-empty, a FAIL unexplained, or a promise instead of
+   a tool call.
+1a. **An empty backlog is not the end of the project — go find work.** "No pending tasks" means *the list is stale*, never *the project is done*. The transpiler is a 91-ROM target and not a finished product; whenever the todo list empties, run a discovery pass **as the next action** and write the findings into `WORKPLAN.md` as `F<N>` entries before doing anything else. Discovery sources, all of them: failing or INCONCLUSIVE ROMs; `docs/roadmap.md` scope gaps; sections of the output that are still approximate (timing, audio, link cable, RTC, EEPROM/Flash save, prefetch/waitstates); stubs and `unhandled instruction` counts; every gate in `scripts/check` + `scripts/verify` that cannot fail or is not in T0; stale or unverified PASS rows; `docs/codegen-pitfalls.md` known bug classes; and any accuracy claim in the docs with no measurement behind it. Stop only when discovery itself comes back empty **with the search shown** — and even then, open a new question rather than declaring the project finished. Never use "backlog is empty" as a reason to end a turn.
+2. **Never end a turn with a promise.** A turn ends when no tool call is emitted, so "Next I will …", "Dispatching that now", or a status report followed by prose is an empty promise and the main way this project stalls. End every turn with a tool call **in flight** — a dispatch, a build, a test run, a commit. If you catch yourself writing a next step instead of doing it, do it in that same message.
+3. **No permission-seeking.** The backlog lives in WORKPLAN.md, so "should I continue?" / "want me to pursue it?" is always answered already. Pick the highest-priority non-blocked item and run it.
+4. **The only valid stops:** (a) a destructive or irreversible action needs the user's confirmation; (b) genuine ambiguity that changes *what* gets built — one short question, then continue. An empty backlog is **not** a valid stop (rule 1a): an empty `WORKPLAN.md` is a signal to run discovery, not to report completion.
+5. **Resource budget:** at most 2 concurrent subagents; exactly 1 when applying a fix to shared code (PPU, DMA, memory, codegen dispatch) until that fix passes the canary gate; 2 for independent read-only investigations. No background command longer than 20 minutes — long sweeps run detached with a log file.
+6. **Parallelism applies to investigation, not to application.** Independent read-only investigations run together; fixes to shared code apply one at a time (rule 26a).
+7. **Dispatch is the default; inline is the exception (enforced).** Every non-trivial task starts as a subagent lane, dispatched BEFORE main-thread work: investigations → `@explorer`, bounded implementations → `@fixer`. Main-thread execution is allowed only for: (a) the single shared-code fix mid-canary (rules 5/26a), (b) control-plane acts — verifying a lane's diff, one read, one command, a commit, todowrite; (c) work whose full context is already in-thread AND needs ≤3 tool calls — state that justification in one line before starting. Every todo carries an owner tag (`[main]` or `[@explorer]`/`[@fixer]`); an untagged todo defaults to a lane. Enforcement is the turn-end gate: a `[main]` todo that consumed ≥4 tool calls in one turn is redispatched to a lane with its accumulated findings before the turn closes. Working serially through two independent pending items is a violation — ≥2 independent items must run as ≥2 concurrent lanes (within the rule 5 budget).
 
-41. **NO permission-seeking when work is queued** — if the todo list has ≥1 pending item, dispatch it. Never ask "Continue?" / "anything else?" / "should I proceed?" / "let me know" when there is queued work. Valid pause reasons are ONLY: (a) a destructive operation needing confirmation (global §2), (b) genuine ambiguity requiring one clarifying question (global §6), (c) ALL todos are genuinely blocked and rule 27 yielded zero new work. "Waiting for inspiration" is not a valid pause. **Violation signal:** any reply containing "Continue?" / "anything else?" / "should I proceed?" while ≥1 pending todo exists.
+## Subagent Evidence Contract
 
-42. **Batch dispatch all independent ready todos** — when ≥2 todos are ready-to-dispatch (no shared write scope, no dependency on each other's results), emit ALL `task` calls in a SINGLE message. Never dispatch one, wait for it, then dispatch the next. If only 1 todo is ready but 3 are pending, dispatch the 1 and use the wait time to run rule 27 and refill the queue. **Violation signal:** a partial dispatch (1 of N ready todos) in a single turn, followed later by another dispatch of an independent todo.
-
-43. **Codegen changes need zero user approval** — rule 4a means literally: apply fix → build → canary regression (one ROM) → full L3 sweep (91 ROMs) → commit, ALL in one autonomous cycle. No "should I apply this codegen fix?" checkpoint. The canary result is the only gate: pass → proceed to full sweep; fail → debug. The full sweep result is the next gate: pass → commit; fail → debug. Never ask the user to approve a codegen change mid-cycle. **Violation signal:** any "should I proceed with this codegen fix?" / "ok to apply?" message for a codegen change.
-
-44. **Never idle-wait on a subagent** — when a subagent is running and you have other ready work, dispatch it in parallel. If you have NO other ready work, use the wait time to: (a) run rule 27 work discovery, (b) read code/docs to prepare the next dispatch brief, (c) reconcile completed subagent results, (d) update WORKPLAN.md/test-roms.md. Stopping to "wait for results" when there is preparable work is a process error. **Violation signal:** a reply that says "waiting for subagent X" while ≥1 ready todo exists undisturbed.
-
-45. **One comprehensive probe per investigation round, never incremental serial probes** — when investigating a runtime bug (blank screen, hang, wrong render), the first probe dispatched must capture ALL relevant signals in a single run: registers at the decision point, DMA channel configurations (all 4 channels: source/dest/count/control), VRAM/palette/OAM write counts, IRQ delivery (VBlank/HBlank), HALT enter/exit transitions, and the specific register or flag the bug hypothesis depends on. Do NOT dispatch a probe that captures one signal, read the result, then dispatch a second probe for the next signal — each probe round is minutes of wall-clock. If two probe angles are independent, dispatch them as parallel subagent lanes in ONE message per rule 34a; never run probe-1, read result, then probe-2. A probe that returns "need to also check X" is a defective probe — the brief must enumerate every signal to capture up front. **Violation signal:** three or more sequential fixer/explorer calls on the same ROM, each adding one new probe, when one call with a comprehensive probe brief would have surfaced the root cause.
-
-46. **Refresh queue every 4 completed todos** — after every 4 todos marked completed in the opencode `todowrite`, run the rule 27 work discovery loop, then import any new tasks discovered into `todowrite` and add new `F<N>` entries to `WORKPLAN.md`. This keeps the backlog from running dry mid-session and ensures WORKPLAN.md and todowrite stay synchronized. **Violation signal:** fewer than 3 pending todos remain in `todowrite` without a fresh work-discovery pass having run, OR a work-discovery pass that finds new work but does not import it into `todowrite`.
-
-47. **Async-first: parallelize or perish** — every independent task MUST be dispatched as a parallel subagent in the same message. Serial execution of independent tasks is a process violation, not a style choice. The orchestrator NEVER serializes work that can run concurrently. Concretely: (1) if two tasks don't share a write scope, dispatch both NOW in the same message — never "I'll do A, then B." (2) While subagents run, the orchestrator does non-overlapping work (doc updates, WORKPLAN sync, code reading, reconciliation) — it never sits idle waiting. (3) A turn that dispatches only 1 subagent when 2+ are ready is a violation. (4) Build + test + transpile are ALWAYS delegated, never run inline (rule 29). (5) Investigation of N failing ROMs = N parallel `@explorer` lanes, always, in ONE message. (6) The orchestrator reads code, prepares briefs, and reconciles results while subagents run — it does not wait for a subagent to finish before starting other independent work. **Violation signal:** any turn with only 1 `task` call when ≥2 independent tasks are ready, or any reply that says "after X finishes, I'll start Y" when X and Y are independent, or any reply that says "waiting for subagent X" when preparable work exists.
+1. **Every subagent returns raw evidence** — exact command, exit status, and the relevant output excerpt. A claim without a command is rejected and the result is re-run.
+2. **Verify any cited file:line before acting on it** (rule 8c).
+3. **A subagent that stops and reports instead of forcing a change is doing the right thing** — accept the report, and prefer it to a fix built on an unverified premise.
 
 ## Zero Tolerance for Stubs
 

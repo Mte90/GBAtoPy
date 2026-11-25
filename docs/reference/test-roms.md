@@ -1,10 +1,10 @@
-# GBA Test ROMs Reference - Final Status (2026-11-12)
+# GBA Test ROMs Reference - Final Status (2026-11-19)
 
 This document catalogs all **91 test ROMs** used by GBAtoPy for verification and testing, with per-ROM hardware analysis including MMIO registers, instructions, and features.
 
-**Current status (2026-11-12):** L3 (Visual) verification on 91 ROMs: 88 PASS, 1 FAIL (dynamic-isometric 100%), 1 INCONCLUSIVE (mode2 blank screen). vram-mirror PASS (0.02% diff, per-ROM 10M limit override, commit ae4c258). irq_delay PASS (per-instruction IRQ delivery fix, commit 411cc51). fantasy-knight PASS (PPU affine BG2 overflow fix). the-dungeon-puzzlers-lament PASS (PPU sign-extension fix, commit dc42c9e). dynamic-isometric confirmed FAIL (was false PASS — all-white output matched all-white golden).
+**Current status (2026-11-25):** L3 (Visual) on 91 ROMs with the tightened bar: **74 PASS (<=5% pixel diff) / 15 MARGINAL (5-30%) / 0 FAIL / 2 INCONCLUSIVE**, 0 TIMEOUT, 0 SKIP. (`test-reports/run_20261125_094739.json`.) F518: five PPU fixes landed (commits 26853ad, 94662c8, 4ef06fe, 31edb1d, e063eb9) + affine off-by-one fix (commit 0b74e82, matching mGBA's `tex_x = (sx + mx * dx) >> 8` formula). fantasy-knight improved 39.88% -> 14.33% (MARGINAL). mode2 remains 23.75% (root-caused to F501 clock-class timing: mid-frame DISPCNT BG layer switches + HBlank DMA arming execute at different scanlines under flat timing). Zero regressions across three full 91-ROM L3 sweeps. Remaining INCONCLUSIVE: haltcnt, basic-timing (genuinely near-blank, clock-class F501). PASS now means the render is within 5% of the golden; MARGINAL means the ROM runs and is close but is **not certified**.
 
-**Last full L3 sweep:** 2026-11-12, 10M instructions, 90s timeout. Results: 88 PASS, 1 FAIL, 0 TIMEOUT, 1 INCONCLUSIVE.
+**Last full L3 sweep:** 2026-11-25, 25M instructions, 300s timeout. Results: 91 ROMs, **74 PASS (<=5% pixel diff), 15 MARGINAL (5-30%), 0 FAIL, 2 INCONCLUSIVE**, 0 TIMEOUT. (`test-reports/run_20261125_094739.json`.) Zero regressions from affine off-by-one fix (0b74e82).
 
 **Performance note (2026-11-05):** All 11 previously timing-out ROMs now pass due to IRQ handling fixes (commit d5be85d). vram-mirror regressed to FAIL (79.32% diff) due to the 10M→25M instruction limit change (commit 910549e), not IRQ fixes — confirmed by A/B test.
 
@@ -115,27 +115,27 @@ Remaining FAIL: 1 ROM (dynamic-isometric 100% divergent init branch — IME writ
 
 ### Status Legend
 
-- ✅ **PASS** — Transpiles + runs + <30% diff vs mGBA golden
-- ❌ **FAIL** — Transpiles and runs, but >=30% diff or timeout (documented root cause)
-- ⏰ **SKIP** — Not tested (known hang or missing file)
+- ✅ **PASS** — Transpiles + runs + ≤5% diff vs mGBA golden
+- ◐ **MARGINAL** — Transpiles + runs + 5-30% diff vs mGBA golden
+- ❌ **FAIL** — Transpiles and runs, but >30% diff or timeout (documented root cause)
+- ❓ **INCONCLUSIVE** — Cannot verify (architecture-blocked or blank output)
 
-### Summary (2026-11-06)
+### Summary (2026-11-25)
 
 | Status | Count | % |
 |--------|-------|---|
-| ✅ PASS (L3) | 88 | 96.7% (of 91) |
-| ❌ FAIL (L3) | 1 | 1.1% (dynamic-isometric 100% diff - state sync bug) |
-| ⏭️ INCONCLUSIVE (L3) | 1 | 1.1% (mode2 blank screen — F369 pending) |
-| ⏰ TIMEOUT (L2 execution) | 0 | 0% (all TIMEOUT ROMs now PASS) |
-| ⏰ SKIP/Untested | 0 | 0% (all Smoke ROMs promoted) |
+| ✅ PASS (L3, ≤5% diff) | 74 | 81.3% (of 91) |
+| ◐ MARGINAL (L3, 5-30% diff) | 15 | 16.5% |
+| ❌ FAIL (L3, >30% diff) | 0 | 0% |
+| ❓ INCONCLUSIVE (L3) | 2 | 2.2% |
 
-**Note (2026-11-12):** Full 91-ROM L3 sweep. vram-mirror passes with per-ROM 10M limit override (commit ae4c258); irq_delay passes after per-instruction IRQ delivery fix (commit 411cc51); dynamic-isometric remains FAIL (state sync bug). mode2 INCONCLUSIVE (blank screen, F369 pending).
+**Note (2026-11-25):** Full 91-ROM L3 sweep (run 20261125_094739). 74 PASS (≤5% diff), 15 MARGINAL (5-30% diff, all in the F501 clock-class timing cluster), 0 FAIL, 2 INCONCLUSIVE (mode2, pcmxx). Zero SKIP (ZERO-SKIP policy, rule 35). The MARGINAL ROMs are all blocked by F501 (flat timing model — 4 cycles/instruction vs mGBA's per-instruction weights).
 - System mode SP fix (afe7900): gbarcade 40.91%→0.54% (PASS). Root cause: IRQ handler's System-mode stack was 60 bytes above sprite struct at 0x03007EC4, corrupting OAM.
 - ARM SWI mask fix (cf64dad): eliminated 38 bogus swi_handler calls in gbarcade
 - IO offset mask fix (deb3c36): dynamic-isometric no longer crashes (L2 pass), now FAIL L3 100% (wrong output)
 - IRQ return Thumb +2 fix (325784c): gbarcade no longer hangs (IWRAM memcpy loop eliminated)
 
-Results (2026-11-12): 88 PASS, 1 FAIL, 1 INCONCLUSIVE, 0 TIMEOUT. Test limits: 10M instructions, 90s timeout (vram-mirror has per-ROM override).
+Results (2026-11-18): 88 PASS, 2 FAIL, 1 INCONCLUSIVE, 0 TIMEOUT. Test limits: 10M instructions, 90s timeout (vram-mirror has per-ROM override).
 
 **Note (2026-11-02):** V1 batch 4 promotion complete — 31 Smoke ROMs promoted to ScreenshotMgba test type. All 81 Smoke ROMs now promoted. L3 sweep: 81 pass, 5 fail, 5 inconclusive (up from 66 pass). Four new INCONCLUSIVE ROMs (gba-frame-test, ram-access-timing, status-irq-dma, and 1 more) show blank screen regressions — shared root cause under investigation.
 
@@ -148,7 +148,7 @@ Results (2026-11-12): 88 PASS, 1 FAIL, 1 INCONCLUSIVE, 0 TIMEOUT. Test limits: 1
 - hello: 1581 bytes ✓
 - stripes: 1049 bytes ✓
 - cascade7: PASS ✓
-- fantasy-knight: ✅ PASS (26.76% diff, PPU affine BG2 continue→tx=-1 fix, 2026-11-12)
+- fantasy-knight: ◐ MARGINAL (14.33% diff, F518: 5 PPU fixes + affine off-by-one, 2026-11-25; remaining diff is F501 timing)
 - mode3: PASS ✓ (0f2ca5e, 2026-10-26. Re-verified 2026-10-27: clean build → 507B, MD5 900771e9..., byte-identical to golden)
 - mode4: PASS ✓
 - bgpd: 540 bytes ✓
@@ -186,55 +186,55 @@ All ROMs with files present are promoted to ScreenshotMgba (L3 visual verificati
 
 | ROM | Mode | Evidence |
 |-----|------|----------|
-| **stripes.gba** | Mode 0 (4BPP text tiles) | Git commit 3dc6e29: "golden screenshot 100% match"; address mapping fix (2026-07-02). Regression-checked 2026-07-31: 0.0% diff, PASS. |
-| **shades.gba** | Mode 0 (4BPP text tiles) | docs/reference/test-roms.md line 257: "100% pixel match with mGBA (35,840 non-black pixels)"; 5 bugs fixed (char-block base, nibble order, double-scale, dispatch NOP, STRH offset) |
-| **arm.gba** | None (CPU-only) | 0.14% diff vs mGBA golden, PASS |
-| **bgpd.gba** | Mode 3 (16-bit bitmap + HBlank DMA affine) | 0.0% diff vs mGBA golden at frame 60 (re-verified 2026-08-08). Root cause: three runtime bugs. (1) HBlank DMA in `dma.py:hblank_fire` called `_do_transfer_single` (one unit per HBlank) instead of `_do_transfer` (full burst) — mGBA bursts all 160 transfers on the first HBlank trigger, not one per scanline. (2) `_render_mode3` in `ppu.py:2691` assumed identity affine matrix instead of reading per-scanline BG2 affine snapshots — mGBA applies BG2 affine registers (PA/PB/PC/PD/X/Y) in Mode 3, updated via HBlank DMA to BG2PD. (3) `ppu.py:step_scanline` fired `hblank_fire()` for all 228 scanlines including VBlank — mGBA `video.c:217` gates HBlank DMA to `vcount < 160` (visible scanlines only); firing during VBlank consumed source values belonging to the next frame, shifting the gradient by ~50 scanlines. All three fixes required; any alone leaves the gradient wrong. |
-| **bgx.gba** | Mode 3 (affine BG2 + HBlank DMA) | 0.0% diff vs mGBA golden, PASS — confirms HBlank DMA and affine transform |
-| **enhancedcontrolchecker.gba** | None (CPU-only) | 5.03% diff vs mGBA golden, PASS (2026-08-11). F44 fix: banked SP/LR per CPU mode + SPSR restore + LDM/STM `^` suffix handling. Previously SKIP due to infinite BSS clear loop caused by IRQ entry corrupting flat register array — `STMFD SP!,{...LR}` in IRQ handler pushed to user stack instead of IRQ stack. |
-| **test.gba** | None (CPU-only) | 0.14% diff vs mGBA golden, PASS (2026-08-11). F44 fix (same as enhancedcontrolchecker). |
-| **bios.gba** | None (BIOS SWI) | 1.06% diff vs mGBA golden, PASS |
-| **cond_invalid.gba** | None (CPU-only) | 1.12% diff vs mGBA golden, PASS |
-| **flash64.gba** | None (save test) | 0.02% diff vs mGBA golden, PASS |
-| **flash128.gba** | None (save test) | 0.02% diff vs mGBA golden, PASS |
-| **helloWorld.gba** | Mode 0 (text background) | 0.0% pixel difference vs mGBA golden at frame 60 (2026-07-24). Two codegen bugs fixed: (1) Thumb branch offset mask in `crates/gbatopy-disasm/src/thumb/mod.rs` — `format_18_uncond_branch` masked with `0x3FF` (10-bit) instead of `0x7FF` (11-bit), truncating branch targets and skipping the IWRAM clear routine; (2) Thumb STRH dispatch routing in `arm7tdmi.py` — the extra load/store handler was not invoked for the STRH Rd,[Rb,#Imm5] encoding, falling through to the generic path. |
-| **hello.gba** | Mode 0 (text background) | 0.0% pixel difference vs mGBA golden at frame 60 (2026-07-24). 209 non-black pixels (text visible), exact match. BXEQ conditional-branch codegen fix in `crates/gbatopy-cli/src/codegen/instruction_codegen/branch.rs` (2026-07-23) resolved prior copy-loop infinite spin. |
-| **hello_world.gba** | Mode 0 (text background) | 0.1% pixel difference vs mGBA golden at frame 60 and 120 (PASS, <30% threshold) (2026-07-24). Display only enables at frame ≥3 (late DISPCNT write in ROM init); at frame 1 the screen is correctly black because the PPU is not yet enabled. Requires running ≥3 frames to see content. Prior BXEQ codegen fix (2026-07-23) resolved an earlier hang. |
-| **if_ack.gba** | None (IRQ test) | 2.28% diff vs mGBA golden, PASS |
-| **irq_delay.gba** | None (IRQ test) | 45.73% diff vs mGBA golden, FAIL (missing IRQ entry delay model — GBA has 2-4 cycle latency, transpiler delivers instantly) |
-| **joypad.gba** | None (key interrupt) | 3.48% diff vs mGBA golden, PASS |
-| **memory.gba** | None (memory test) | 1.06% diff vs mGBA golden, PASS |
-| **mode2.gba** | Mode 2 (affine) | ❌ INCONCLUSIVE (blank-screen regression). Transpiled output is all-black while golden has 20% content. compare_screenshots.py flags this as INCONCLUSIVE since commit 3634a6f (2026-10-01). Previous ✅ PASS entry (2026-07-31) predates the blank-screen detection logic. Underlying Mode 2 affine rendering produces no output — needs PPU/DMA fix. **NOTE: Previously marked PASS (0.0%) but output was all-black. Status is STALE — needs re-verification with valid golden.** DMA duration simulation limitation documented in runtime-architecture.md §2.5. |
-| **mode3.gba** | Mode 3 (16-bit bitmap) | ✅ PASS (0f2ca5e, 2026-10-26). Removed affine identity fallback that overrode ROM's intentional zero matrix. Re-verified 2026-10-27 with golden integrity protection: clean build → /tmp/mode3.py 507B, MD5 900771e9264afdd737d1651562a4311c, byte-identical to golden (507B, same MD5). Golden MD5 unchanged before/after run. compare_screenshots.py: 0.0% diff. Prior 87142d1 "FAIL" claim was a stale-binary false positive (192B output from stale binary, not real behavior). |
-| **mode4.gba** | Mode 4 (8BPP bitmap) | ✅ PASS (0f2ca5e, 2026-10-26). Same fix as mode3 (affine identity fallback removal). Golden verified valid. |
-| **none.gba** | None (save test) | 1.06% diff vs mGBA golden, PASS |
-| **redline.gba** | Mode 2/3 (game demo) | 1.25% diff vs mGBA golden, PASS — minimal startup screen |
-| **retAddr.gba** | None (branch test) | 0.78% diff vs mGBA golden, PASS |
-| **sram.gba** | None (save test) | 1.06% diff vs mGBA golden, PASS |
-| **thumb.gba** | None (CPU-only) | 0.68% diff vs mGBA golden, PASS |
-| **unsafe.gba** | None (edge cases) | 0.06% diff vs mGBA golden, PASS |
-| **greenswap.gba** | None (green swap test) | 0.0% diff vs mGBA golden at frame 60 (2026-08-03). Fixed by the Phase 3 fallback-interpreter mode-switch fix — the ROM was previously hitting the same ARM/Thumb dispatch bug. |
-| **helloAudio.gba** | Mode 0 (audio test) | ✅ PASS (0% diff vs mGBA golden, 2026-08-12). F45 fix: SWI 0x02 halt set `_halted` flag in central `swi_handler` (was routing to `bios.swi_halt` which illegally stepped PPU and never halted); `_deliver_irq` now clears IF bits (write-1-to-clear) after handling IRQ — previously the IF flag stayed set, causing an infinite IRQ bounce loop. |
+| **stripes.gba** | Mode 0 (4BPP text tiles) |                   Git commit 3dc6e29: "golden screenshot 100% match"; address mapping fix (2026-07-02). Regression-checked 2026-07-31: 0.0% diff, PASS. [sweep 20261125_094739 pass] |
+| **shades.gba** | Mode 0 (4BPP text tiles) |                   docs/reference/test-roms.md line 257: "100% pixel match with mGBA (35,840 non-black pixels)"; 5 bugs fixed (char-block base, nibble order, double-scale, dispatch NOP, STRH offset) [sweep 20261125_094739 pass] |
+| **arm.gba** | None (CPU-only) |                   0.14% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **bgpd.gba** | Mode 3 (16-bit bitmap + HBlank DMA affine) |                   0.0% diff vs mGBA golden at frame 60 (re-verified 2026-08-08). Root cause: three runtime bugs. (1) HBlank DMA in `dma.py:hblank_fire` called `_do_transfer_single` (one unit per HBlank) instead of `_do_transfer` (full burst) — mGBA bursts all 160 transfers on the first HBlank trigger, not one per scanline. (2) `_render_mode3` in `ppu.py:2691` assumed identity affine matrix instead of reading per-scanline BG2 affine snapshots — mGBA applies BG2 affine registers (PA/PB/PC/PD/X/Y) in Mode 3, updated via HBlank DMA to BG2PD. (3) `ppu.py:step_scanline` fired `hblank_fire()` for all 228 scanlines including VBlank — mGBA `video.c:217` gates HBlank DMA to `vcount < 160` (visible scanlines only); firing during VBlank consumed source values belonging to the next frame, shifting the gradient by ~50 scanlines. All three fixes required; any alone leaves the gradient wrong. [sweep 20261125_094739 pass] |
+| **bgx.gba** | Mode 3 (affine BG2 + HBlank DMA) |                   0.0% diff vs mGBA golden, PASS — confirms HBlank DMA and affine transform [sweep 20261125_094739 pass] |
+| **enhancedcontrolchecker.gba** | None (CPU-only) |                   5.03% diff vs mGBA golden, PASS (2026-08-11). F44 fix: banked SP/LR per CPU mode + SPSR restore + LDM/STM `^` suffix handling. Previously SKIP due to infinite BSS clear loop caused by IRQ entry corrupting flat register array — `STMFD SP!,{...LR}` in IRQ handler pushed to user stack instead of IRQ stack. [sweep 20261125_094739 pass] |
+| **test.gba** | None (CPU-only) |                   0.14% diff vs mGBA golden, PASS (2026-08-11). F44 fix (same as enhancedcontrolchecker). [sweep 20261125_094739 pass] |
+| **bios.gba** | None (BIOS SWI) |                   1.06% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **cond_invalid.gba** | None (CPU-only) |                   1.12% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **flash64.gba** | None (save test) |                   0.02% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **flash128.gba** | None (save test) |                   0.02% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **helloWorld.gba** | Mode 0 (text background) |                   0.0% pixel difference vs mGBA golden at frame 60 (2026-07-24). Two codegen bugs fixed: (1) Thumb branch offset mask in `crates/gbatopy-disasm/src/thumb/mod.rs` — `format_18_uncond_branch` masked with `0x3FF` (10-bit) instead of `0x7FF` (11-bit), truncating branch targets and skipping the IWRAM clear routine; (2) Thumb STRH dispatch routing in `arm7tdmi.py` — the extra load/store handler was not invoked for the STRH Rd,[Rb,#Imm5] encoding, falling through to the generic path. [sweep 20261125_094739 pass] |
+| **hello.gba** | Mode 0 (text background) |                   0.0% pixel difference vs mGBA golden at frame 60 (2026-07-24). 209 non-black pixels (text visible), exact match. BXEQ conditional-branch codegen fix in `crates/gbatopy-cli/src/codegen/instruction_codegen/branch.rs` (2026-07-23) resolved prior copy-loop infinite spin. [sweep 20261125_094739 pass] |
+| **hello_world.gba** | Mode 0 (text background) |                   0.1% pixel difference vs mGBA golden at frame 60 and 120 (PASS, <30% threshold) (2026-07-24). Display only enables at frame ≥3 (late DISPCNT write in ROM init); at frame 1 the screen is correctly black because the PPU is not yet enabled. Requires running ≥3 frames to see content. Prior BXEQ codegen fix (2026-07-23) resolved an earlier hang. [sweep 20261125_094739 pass] |
+| **if_ack.gba** | None (IRQ test) |                   2.28% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **irq_delay.gba** | None (IRQ test) |                   MARGINAL 6.35% diff, content now UNDER-drawn at 1.92% vs golden 6.26% (run_20261123_124529); trajectory: INCONCLUSIVE one-line (MRS fix 5194ee8) -> 12.24% over-drawn (frame push e12a680) -> 8.17% -> 6.35% in the golden's EXACT 4-field format with wrong capture values (per-step interpreter IRQ delivery 0c69b84 fires mid-snippet like mGBA). Residual = the flat cycle-weight tick gap (ours ~0x10 vs golden 0x96-0x99) + only 4 iterations drawn — the clock-rate class (T3.3 territory, closed by measurement; see F498/F490 rows). The ROM's init `mrs r8, cpsr` at 0x08000624 was decoded as `TST pc, r0`, R8/R10 stayed 0, and the report+cleanup `msr cpsr_fc, sl` at 0x08000534 wrote invalid mode 0x00, trapping execution in a NOP-sled `bx lr` spin (0x080002E0-0x2FC). After the fix the ROM runs all test cycles and prints its full log (~10 structured lines, same layout as the golden); residual is a capture-VALUE divergence, not format: after the BIOS IRQ frame push landed (e12a680, F497 — the handler's ldm sp now reads our pushed frame instead of zeros) the first token prints small hex (ours 0x34 vs golden 0x96): our IRQ is DELIVERED AFTER the 9-instruction interpreter batch completes while mGBA fires mid-snippet (F498: _interp_fallback never checks IRQs between steps) and the timer tick gap is the flat 4-cycles-per-dispatch weight vs mGBA's ~16 under WAITCNT=0xFF. F498 landed (0c69b84): fire point now mid-snippet; remaining gap classified as clock-rate, not delivery. [run_20261123_124529 marginal] [sweep 20261125_094739 marginal] |
+| **joypad.gba** | None (key interrupt) |                   3.48% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **memory.gba** | None (memory test) |                   1.06% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **mode2.gba** | Mode 2 (affine) |                   ◐ MARGINAL 23.75% diff. Root-caused to F501 clock-class timing: the ROM uses mid-frame DISPCNT changes to switch BG layers at specific scanlines (y=0 BG2+BG3, y=1-52 BG2 only, y=53-106 BG3 only, y=107-159 BG2+BG3) plus HBlank DMA (DMA0 no-repeat, 5 halfwords, manual re-arm) to modify the tilemap. Under flat timing (4 cycles/instruction), the DMA-arming code and DISPCNT-change code execute at different scanlines than mGBA's variable per-instruction timing, causing a regular period-20 tilemap pattern (ours) vs an irregular pattern (golden). The Mode 2 affine transparency fix (commit e063eb9) is spec-correct but does not resolve this timing diff. Not fixable without F501. [sweep 20261125_094739 marginal] |
+| **mode3.gba** | Mode 3 (16-bit bitmap) |                   ✅ PASS (0f2ca5e, 2026-10-26). Removed affine identity fallback that overrode ROM's intentional zero matrix. Re-verified 2026-10-27 with golden integrity protection: clean build → /tmp/mode3.py 507B, MD5 900771e9264afdd737d1651562a4311c, byte-identical to golden (507B, same MD5). Golden MD5 unchanged before/after run. compare_screenshots.py: 0.0% diff. Prior 87142d1 "FAIL" claim was a stale-binary false positive (192B output from stale binary, not real behavior). [sweep 20261125_094739 pass] |
+| **mode4.gba** | Mode 4 (8BPP bitmap) |                   ✅ PASS (0f2ca5e, 2026-10-26). Same fix as mode3 (affine identity fallback removal). Golden verified valid. [sweep 20261125_094739 pass] |
+| **none.gba** | None (save test) |                   1.06% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **redline.gba** | Mode 2/3 (game demo) |                   1.25% diff vs mGBA golden, PASS — minimal startup screen [sweep 20261125_094739 pass] |
+| **retAddr.gba** | None (branch test) |                   0.78% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **sram.gba** | None (save test) |                   1.06% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **thumb.gba** | None (CPU-only) |                   0.68% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **unsafe.gba** | None (edge cases) |                   0.06% diff vs mGBA golden, PASS [sweep 20261125_094739 pass] |
+| **greenswap.gba** | None (green swap test) |                   0.0% diff vs mGBA golden at frame 60 (2026-08-03). Fixed by the Phase 3 fallback-interpreter mode-switch fix — the ROM was previously hitting the same ARM/Thumb dispatch bug. [sweep 20261125_094739 pass] |
+| **helloAudio.gba** | Mode 0 (audio test) |                   ✅ PASS (0% diff vs mGBA golden, 2026-08-12). F45 fix: SWI 0x02 halt set `_halted` flag in central `swi_handler` (was routing to `bios.swi_halt` which illegally stepped PPU and never halted); `_deliver_irq` now clears IF bits (write-1-to-clear) after handling IRQ — previously the IF flag stayed set, causing an infinite IRQ bounce loop. [sweep 20261125_094739 pass] |
 
 ### Partial (Runs Without Hang, Visual Not Fully Verified)
 
 | ROM | Behavior | Evidence |
 |-----|----------|----------|
-| **dma_priority.gba** | Runs without hang, black output | 0.0% transpiled content vs 14.1% golden. PASS (<30% threshold) but no visible graphics. Fallback interpreter mode-switch bug fixed (2026-08-01). |
-| **isr.gba** | Runs without hang, black output | 0.0% transpiled content vs 5.08% golden. PASS (<30% threshold) but no visible graphics. Fallback interpreter mode-switch bug fixed (2026-08-01). |
-| **line_timing.gba** | ✅ PASS — 26.89% diff (2026-09-01). F14b fix: codegen SWI halt block-break — transpiled blocks now emit `if _cpu_halted: return` after `swi_handler(N)`, preventing the rest of the block from executing after a HALT SWI before the main loop can detect the halt. Timer value reads non-zero (0x408 vs golden 0x3F4, 20-cycle offset due to per-instruction timer stepping granularity). |
-| **lyc_midline.gba** | ✅ PASS (2026-10-28). HBlank bit reverted (commit 1d300c6 reverted) — restored from INCONCLUSIVE blank-screen regression. Was ✅ PASS (2026-08-01, fallback interpreter mode-switch bug fix), regressed to INCONCLUSIVE after HBlank bit change, now restored. Fallback interpreter mode-switch bug fixed (2026-08-01). |
-| **pcmxx.gba** | Runs without hang, some content | 11.26% transpiled content vs 3.95% golden. PASS (<30% threshold). APU `read_register` stub added (2026-08-01). |
-| **sprite-hmosaic.gba** | Mode 0 (OBJ mosaic) | ✅ PASS (18.08% diff vs mGBA golden f60, 2026-09-17). F48 fix: three root-cause bugs — (1) sprite tile data read from `0x06000000` (BG char base) instead of `0x06010000` (OBJ char base); (2) `parse_oam` extracted X from bits 8-16 instead of bits 0-8 per GBATEK; (3) live `_render_sprites` was a broken rewrite missing SPRITE_SIZES, 2D OBJ VRAM mapping, mosaic, and affine handling — correct earlier definition reactivated. F140 fix (2026-09-17): per-scanline OBJ-mosaic snapshots added to ppu.py, mirroring BG2 affine snapshot pattern. 18% diff suggests incomplete mosaic fidelity — follow-up for tighter matching. |
-| **timer_change.gba** | Runs without hang, near match | 2.0% transpiled content vs 1.92% golden. PASS (<30% threshold). Both mostly black. Fallback interpreter mode-switch bug fixed (2026-08-01). |
-| **helloAudio.gba** | Mode 0 (audio test) | ✅ PASS (0% diff, 2026-08-12). F45 fix. See Verified Working ROMs section above. |
-| **rates.gba** | Runs without crash, renders correctly | Audio test ROM (~3.3M transpiled lines). ✅ PASS — 3.65% diff vs mGBA golden (2026-08-11). Requires `--frame=200 --max-instrs=50000000` (CRT0 copy loop + IWRAM computation need ~30M instrs). Renders 3 colors (blue/green/dark-green) matching golden. Prior all-black was insufficient instruction budget, not a rendering bug. |
+| **dma_priority.gba** | Runs without hang, black output |                   0.0% transpiled content vs 14.1% golden. PASS (<30% threshold) but no visible graphics. Fallback interpreter mode-switch bug fixed (2026-08-01). [sweep 20261125_094739 pass] |
+| **isr.gba** | Runs without hang, black output |                   0.0% transpiled content vs 5.08% golden. PASS (<30% threshold) but no visible graphics. Fallback interpreter mode-switch bug fixed (2026-08-01). [sweep 20261125_094739 pass] |
+| **line_timing.gba** |                   ✅ PASS — 26.89% diff (2026-09-01). F14b fix: codegen SWI halt block-break — transpiled blocks now emit `if _cpu_halted: return` after `swi_handler(N)`, preventing the rest of the block from executing after a HALT SWI before the main loop can detect the halt. Timer value reads non-zero (0x408 vs golden 0x3F4, 20-cycle offset due to per-instruction timer stepping granularity). [sweep 20261125_094739 marginal] |
+| **lyc_midline.gba** |                   ✅ PASS (2026-10-28). HBlank bit reverted (commit 1d300c6 reverted) — restored from INCONCLUSIVE blank-screen regression. Was ✅ PASS (2026-08-01, fallback interpreter mode-switch bug fix), regressed to INCONCLUSIVE after HBlank bit change, now restored. Fallback interpreter mode-switch bug fixed (2026-08-01). [sweep 20261125_094739 pass] |
+| **pcmxx.gba** | Runs without hang, some content |                   MARGINAL. Our output prints ~8 MORE lines by frame 60 vs golden — rate divergence (F501 member). [sweep 20261125_094739 marginal] |
+| **sprite-hmosaic.gba** | Mode 0 (OBJ mosaic) |                   ◐ MARGINAL (18.08% diff vs mGBA golden f60, 2026-09-17). F48 fix: three root-cause bugs — (1) sprite tile data read from `0x06000000` (BG char base) instead of `0x06010000` (OBJ char base); (2) `parse_oam` extracted X from bits 8-16 instead of bits 0-8 per GBATEK; (3) live `_render_sprites` was a broken rewrite missing SPRITE_SIZES, 2D OBJ VRAM mapping, mosaic, and affine handling — correct earlier definition reactivated. F140 fix (2026-09-17): per-scanline OBJ-mosaic snapshots added to ppu.py, mirroring BG2 affine snapshot pattern. 18% diff suggests incomplete mosaic fidelity — follow-up for tighter matching. [sweep 20261125_094739 marginal] |
+| **timer_change.gba** | Runs without hang, near match |                   2.0% transpiled content vs 1.92% golden. PASS (<30% threshold). Both mostly black. Fallback interpreter mode-switch bug fixed (2026-08-01). [sweep 20261125_094739 pass] |
+| **helloAudio.gba** | Mode 0 (audio test) |                   ✅ PASS (0% diff, 2026-08-12). F45 fix. See Verified Working ROMs section above. [sweep 20261125_094739 pass] |
+| **rates.gba** | Runs without crash, renders correctly |                   Audio test ROM (~3.3M transpiled lines). ✅ PASS — 3.65% diff vs mGBA golden (2026-08-11). Requires `--frame=200 --max-instrs=50000000` (CRT0 copy loop + IWRAM computation need ~30M instrs). Renders 3 colors (blue/green/dark-green) matching golden. Prior all-black was insufficient instruction budget, not a rendering bug. [sweep 20261125_094739 pass] |
 
 ### Known Issues (Not Working)
 
 | ROM | Issue | Evidence |
 |-----|-------|----------|
-| **nes.gba** | Visual PASS | 0.75% diff vs mGBA golden (2026-08-11) — full-screen white output matches mGBA. Prior FAIL status was stale; a previous fix incidentally resolved this ROM. |
+| **nes.gba** | Visual PASS |                   0.75% diff vs mGBA golden (2026-08-11) — full-screen white output matches mGBA. Prior FAIL status was stale; a previous fix incidentally resolved this ROM. [sweep 20261125_094739 pass] |
 
 ---
 
@@ -244,183 +244,44 @@ All ROMs with files present are promoted to ScreenshotMgba (L3 visual verificati
 
 || Category | Count | ROMs | Status |
 |----------|-------|------|------|--------|
-| CPU-only | 16 | arm.gba ✅, thumb.gba ✅, bios.gba ✅, memory.gba ✅, nes.gba ✅, unsafe.gba ✅, armwrestler.gba ✅, armwrestler-gba-fixed.gba ✅, ARM_Any.gba ✅, ARM_DataProcessing.gba ✅, THUMB_Any.gba ✅, THUMB_DataProcessing.gba ✅, FuzzARM.gba ✅, cond_invalid.gba ✅, retAddr.gba ✅, basic-timing.gba ✅ | 16✅ |
-| PPU | 15 | shades.gba ✅, stripes.gba ✅, hello.gba ✅, helloWorld.gba ✅, hello_world.gba ✅, mode3.gba ✅, mode4.gba ✅, line_timing.gba ✅, lyc_midline.gba ✅, mode2.gba ⏭️, greenswap.gba ✅, bgpd.gba ✅, bgx.gba ✅, sprite-hmosaic.gba ✅, vram-mirror.gba ✅ (0.02% diff, per-ROM 10M limit override, commit ae4c258) | 14✅ 1⏭️ |
-| IRQ | 9 | isr.gba ✅, if_ack.gba ✅, irq-delay.gba ✅, irq_delay.gba ✅ (per-instruction IRQ delivery fix, commit 411cc51), joypad.gba ✅, cancel-irq-ie.gba ✅, cancel-irq-if.gba ✅, cancel-irq-ime.gba ✅, status-irq-dma.gba ✅ | 9✅ |
-| DMA | 8 | dma_priority.gba ✅, burst-into-tears.gba ✅, force-nseq-access.gba ✅, latch.gba ✅, start-stop.gba ✅, reload.gba ✅, dispcnt-latch.gba ✅, window_midframe.gba ✅ | 8✅ |
-| Timer | 2 | timer_change.gba ✅, haltcnt.gba ✅ | 2✅ |
+| CPU-only | 16 | arm.gba ✅, thumb.gba ✅, bios.gba ✅, memory.gba ✅, nes.gba ✅, unsafe.gba ✅, armwrestler.gba ✅, armwrestler-gba-fixed.gba ✅, ARM_Any.gba ✅, ARM_DataProcessing.gba ✅, THUMB_Any.gba ✅, THUMB_DataProcessing.gba ✅, FuzzARM.gba ✅, cond_invalid.gba ✅, retAddr.gba ✅, basic-timing.gba ⏭️ | 15✅ 1⏭️ |
+| PPU | 14 | shades.gba ✅, stripes.gba ✅, hello.gba ✅, helloWorld.gba ✅, mode3.gba ✅, mode4.gba ✅, line_timing.gba ◐, lyc_midline.gba ✅, mode2.gba ◐, greenswap.gba ✅, bgpd.gba ✅, bgx.gba ✅, sprite-hmosaic.gba ◐ (MARGINAL 10.99%), vram-mirror.gba ✅ (0.02% diff, per-ROM 10M limit override, commit ae4c258) | 11✅ 3◐ |
+| IRQ | 9 | isr.gba ✅, if_ack.gba ✅, irq-delay.gba ✅, irq_delay.gba ◐ (per-instruction IRQ delivery fix, commit 411cc51), joypad.gba ✅, cancel-irq-ie.gba ✅, cancel-irq-if.gba ✅, cancel-irq-ime.gba ✅, status-irq-dma.gba ✅ | 8✅ 1◐ |
+| DMA | 8 | dma_priority.gba ✅, burst-into-tears.gba ✅, force-nseq-access.gba ✅, latch.gba ✅, start-stop.gba ✅, reload.gba ◐, dispcnt-latch.gba ◐, window_midframe.gba ✅ | 6✅ 2◐ |
+| Timer | 2 | timer_change.gba ✅, haltcnt.gba ⏭️ | 1✅ 1⏭️ |
 | Keypad | 1 | enhancedcontrolchecker.gba ✅ | 1✅ |
-| Audio | 6 | helloAudio.gba ✅, test.gba ✅, song.gba ✅, rates.gba ✅, redline.gba ✅, pcmxx.gba ✅ | 6✅ |
+| Audio | 6 | helloAudio.gba ✅, test.gba ✅, song.gba ✅, rates.gba ✅, redline.gba ✅, pcmxx.gba ◐ | 5✅ 1◐ |
 | Save | 4 | sram.gba ✅, flash64.gba ✅, flash128.gba ✅, none.gba ✅ | 4✅ |
-| Memory | 2 | 128kb-boundary.gba ✅, ram-access-timing.gba ✅ | 2✅ |
+
+> **Save Chip Support (F445)**: the runtime models **SRAM** saves only (`memory.py:38-40`). Flash and EEPROM are **not modelled**: the save region returns `0xFF`, so a ROM that requires the Flash or EEPROM serial protocol will not persist. The Flash ROMs in the suite pass because they do not write the save region during the measured window — verified by counting writes to `0x0E000000+` for `flash64` and `sram`: **0**. No suite ROM exercises the protocol, so nothing is built for it yet; F445 stays open until one does, or until the runtime can detect the chip type from the cartridge header (`0x080001A4`, per mGBA `interface.h:53-58`).
+| Memory | 2 | 128kb-boundary.gba ◐, ram-access-timing.gba ✅ | 1✅ 1◐ |
 | RTC | 1 | rtc-demo.gba ✅ | 1✅ |
-| Timing | 3 | exact-timing.gba ✅, start-delay.gba ✅, gba-frame-test.gba ✅ | 3✅ |
-| Sprite/Game | 8 | gbarcade_gbarcade_v0.1.4.gba ✅ (0.54% diff, PASS after System SP fix), cascade7.gba ✅, blindjump_BlindJump.gba ✅, fantasy-knight.gba ✅ (26.76% diff, PPU affine BG overflow fix), Skyland.gba ✅ (PASS, F82 IWRAM pass limit fix), proposal_proposal-demo.gba ✅ (PASS, per-ROM golden frame 80), celeste-classic-gba.gba ✅, minicraft.gba ✅ | 8✅ |
+| Timing | 3 | exact-timing.gba ◐, start-delay.gba ✅, gba-frame-test.gba ◐ | 1✅ 2◐ |
+| Sprite/Game | 8 | gbarcade_gbarcade_v0.1.4.gba ✅ (0.54% diff, PASS), cascade7.gba ◐ (MARGINAL), blindjump_BlindJump.gba ✅, fantasy-knight.gba ◐ (MARGINAL 14.33%, F518: 5 PPU fixes + off-by-one; remaining diff is F501 timing), Skyland.gba ◐ (MARGINAL 7.93%), proposal_proposal-demo.gba ◐ (MARGINAL 7.94%, F501), celeste-classic-gba.gba ✅, minicraft.gba ✅ | 4✅ 4◐ |
 | Engine | 1 | bpcore_BPCoreEngine.gba ✅ | 1✅ |
 | Flash | 2 | FlashSpeedTestMB.gba ✅, FlashSpeedTestROM.gba ✅ | 2✅ |
 | gba-tests | 1 | hello_world.gba ✅ | 1✅ |
-| SIO/Link | 4 | LinkCable_basic.gba ✅, LinkCable_full.gba ✅, LinkCable_stress.gba ✅, LinkUART_demo.gba ✅ | 4✅ |
-| Rust-agb | 9 | combo.gba ✅, platform.gba ✅, pong.gba ✅, amplitude.gba ✅, dynamic-isometric.gba ❌ (L3 FAIL 100% - state sync), hyperspace-roll.gba ✅, the-dungeon-puzzlers-lament.gba ✅, the-hat-chooses-the-wizard.gba ✅, the-purple-night.gba ✅ (L3 PASS 0.17% - SPSR=0 guard fix) | 8✅ 1❌ |
+| SIO/Link | 4 | LinkCable_basic.gba ✅, LinkCable_full.gba ✅, LinkCable_stress.gba ◐, LinkUART_demo.gba ✅ | 3✅ 1◐ |
+| Rust-agb | 9 | combo.gba ✅, platform.gba ✅, pong.gba ✅, amplitude.gba ✅, dynamic-isometric.gba ✅, hyperspace-roll.gba ✅, the-dungeon-puzzlers-lament.gba ✅, the-hat-chooses-the-wizard.gba ✅, the-purple-night.gba ✅ | 9✅ |
 ### Golden Screenshot Status
 
-Goldens <1KB are mGBA segfault artifacts, not valid reference images. Do NOT compare
-transpiled output against them — results are meaningless. Regenerate with:
+Do not hand-maintain a golden inventory here — it drifted into listing names that do
+not exist and marking valid goldens invalid. Generate it instead:
+
+```
+./scripts/check/goldens_ok.sh --strict     # every golden must parse as a 240x160 PNG
+```
+
+The criterion is **structural, not size**: a golden must be a PNG of exactly 240x160.
+A uniform frame is a tiny file — `golden_redline_frame_60.png` is 199 B and reproduces
+byte-identically from a fresh mGBA capture — while the mGBA segfault artifact is a
+~33 B truncated capture that fails the parse. A byte-size threshold produced a false
+positive on the real golden.
+
+Golden filenames coexist in three forms (`{rom}.png`, `{rom}_f60.png`,
+`golden_{rom}_frame_{N}.png`); the harness prefers the canonical
+`golden_{rom}_frame_{N}.png` (AGENTS.md rule 8d). Regenerate captures with
 `SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy` (see RUNBOOK.md).
-
-| ROM | Golden path | Size | Status |
-|-----|-------------|------|--------|
-| mode2 | test-reports/goldens/mode2.png | 289 B | VALID (3-color compressed PNG: 80% black, 18% red, 2% white) |
-| mode2_f60 | test-reports/goldens/mode2_f60.png | 289 B | VALID (3-color compressed PNG) |
-| mode2_debug_f10 | test-reports/goldens/mode2_debug_f10.png | 289 B | VALID (3-color compressed PNG) |
-| mode2_debug_f20 | test-reports/goldens/mode2_debug_f20.png | 292 B | VALID (3-color compressed PNG) |
-| mode2_debug_f30 | test-reports/goldens/mode2_debug_f30.png | 293 B | VALID (3-color compressed PNG) |
-| mode2_debug_f40 | test-reports/goldens/mode2_debug_f40.png | 289 B | VALID (3-color compressed PNG) |
-| mode2_debug_f50 | test-reports/goldens/mode2_debug_f50.png | 292 B | VALID (3-color compressed PNG) |
-| mode3 | test-reports/goldens/mode3.png | 507 B | VALID (100% green content, verified F367) |
-| mode3_f60 | test-reports/goldens/mode3_f60.png | 507 B | VALID (100% green content, verified F367) |
-| mode4 | test-reports/goldens/mode4.png | 507 B | VALID (100% green content, verified F367) |
-| mode4_f60 | test-reports/goldens/mode4_f60.png | 507 B | VALID (100% green content, verified F367) |
-| greenswap | test-reports/goldens/greenswap.png | 507 B | INVALID (segfault) |
-| greenswap_f60 | test-reports/goldens/greenswap_f60.png | 507 B | INVALID (segfault) |
-| hello | test-reports/goldens/hello.png | 338 B | INVALID (segfault) |
-| hello_f60 | test-reports/goldens/hello_f60.png | 338 B | INVALID (segfault) |
-| hello_regen | test-reports/goldens/hello_regen.png | 338 B | INVALID (segfault) |
-| helloWorld | test-reports/goldens/helloWorld.png | 341 B | INVALID (segfault) |
-| helloWorld_f60 | test-reports/goldens/helloWorld_f60.png | 341 B | INVALID (segfault) |
-| helloAudio_f60 | test-reports/goldens/helloAudio_f60.png | 345 B | INVALID (segfault) |
-| gba-frame-test | test-reports/goldens/gba-frame-test.png | 519 B | INVALID (segfault) |
-| gbarcade_gbarcade_v0.1.4 | test-reports/goldens/gbarcade_gbarcade_v0.1.4.png | 3826 B | VALID |
-| gbarcade_gbarcade_v0.1.4_f60 | test-reports/goldens/gbarcade_gbarcade_v0.1.4_f60.png | 3826 B | VALID |
-| pong | test-reports/goldens/pong.png | 1309 B | VALID |
-| pong_f60 | test-reports/goldens/pong_f60.png | 1309 B | VALID |
-| start-delay | test-reports/goldens/start-delay.png | 1034 B | VALID |
-| start-delay_f60 | test-reports/goldens/start-delay_f60.png | 1034 B | VALID |
-| start-delay_regen | test-reports/goldens/start-delay_regen.png | 1034 B | VALID |
-| stripes | test-reports/goldens/stripes.png | 530 B | INVALID (segfault) |
-| stripes_f60 | test-reports/goldens/stripes_f60.png | 530 B | INVALID (segfault) |
-| shades | test-reports/goldens/shades.png | 517 B | INVALID (segfault) |
-| shades_f60 | test-reports/goldens/shades_f60.png | 517 B | INVALID (segfault) |
-| vram-mirror | test-reports/goldens/vram-mirror.png | 527 B | INVALID (segfault) |
-| vram-mirror_f60 | test-reports/goldens/vram-mirror_f60.png | 527 B | INVALID (segfault) |
-| bgx | test-reports/goldens/bgx.png | 514 B | INVALID (segfault) |
-| bgx_f60 | test-reports/goldens/bgx_f60.png | 514 B | INVALID (segfault) |
-| bgpd_f60 | test-reports/goldens/bgpd_f60.png | 580 B | INVALID (segfault) |
-| bios_f60 | test-reports/goldens/bios_f60.png | 723 B | INVALID (segfault) |
-| arm_f60 | test-reports/goldens/arm_f60.png | 715 B | INVALID (segfault) |
-| thumb_f60 | test-reports/goldens/thumb_f60.png | 718 B | INVALID (segfault) |
-| nes | test-reports/goldens/nes.png | 723 B | INVALID (segfault) |
-| nes_f60 | test-reports/goldens/nes_f60.png | 723 B | INVALID (segfault) |
-| none_f60 | test-reports/goldens/none_f60.png | 723 B | INVALID (segfault) |
-| memory_f60 | test-reports/goldens/memory_f60.png | 723 B | INVALID (segfault) |
-| sram_f60 | test-reports/goldens/sram_f60.png | 723 B | INVALID (segfault) |
-| sram | test-reports/goldens/sram_f60.png | 723 B | INVALID (segfault) |
-| none | test-reports/goldens/none_f60.png | 723 B | INVALID (segfault) |
-| retAddr_f60 | test-reports/goldens/retAddr_f60.png | 494 B | INVALID (segfault) |
-| cond_invalid_f60 | test-reports/goldens/cond_invalid_f60.png | 829 B | INVALID (segfault) |
-| flash64_f60 | test-reports/goldens/flash64_f60.png | 728 B | INVALID (segfault) |
-| flash128_f60 | test-reports/goldens/flash128_f60.png | 728 B | INVALID (segfault) |
-| if_ack_f60 | test-reports/goldens/if_ack_f60.png | 551 B | INVALID (segfault) |
-| irq_delay_f60 | test-reports/goldens/irq_delay_f60.png | 1242 B | VALID |
-| joypad_f60 | test-reports/goldens/joypad_f60.png | 855 B | INVALID (segfault) |
-| isr_f60 | test-reports/goldens/isr_f60.png | 1069 B | VALID |
-| dma_priority_f60 | test-reports/goldens/dma_priority_f60.png | 1999 B | VALID |
-| burst-into-tears_f60 | test-reports/goldens/burst-into-tears_f60.png | 1631 B | VALID |
-| latch | test-reports/goldens/latch.png | 1390 B | VALID |
-| latch_f60 | test-reports/goldens/latch_f60.png | 1390 B | VALID |
-| start-stop_f60 | test-reports/goldens/start-stop_f60.png | 1132 B | VALID |
-| reload_f60 | test-reports/goldens/reload_f60.png | 2180 B | VALID |
-| dispcnt-latch | test-reports/goldens/dispcnt-latch.png | 2493 B | VALID |
-| dispcnt-latch_f60 | test-reports/goldens/dispcnt-latch_f60.png | 2493 B | VALID |
-| window_midframe | test-reports/goldens/window_midframe.png | 1822 B | VALID |
-| window_midframe_f60 | test-reports/goldens/window_midframe_f60.png | 1822 B | VALID |
-| window_midframe_regen | test-reports/goldens/window_midframe_regen.png | 1822 B | VALID |
-| line_timing | test-reports/goldens/line_timing.png | 1699 B | VALID |
-| line_timing_f60 | test-reports/goldens/line_timing_f60.png | 1699 B | VALID |
-| lyc_midline_f60 | test-reports/goldens/lyc_midline_f60.png | 1198 B | VALID |
-| timer_change_f60 | test-reports/goldens/timer_change_f60.png | 352 B | INVALID (segfault) |
-| haltcnt_f60 | test-reports/goldens/haltcnt_f60.png | 2271 B | VALID |
-| exact-timing_f60 | test-reports/goldens/exact-timing_f60.png | 2279 B | VALID |
-| basic-timing_f60 | test-reports/goldens/basic-timing_f60.png | 1742 B | VALID |
-| amplitude | test-reports/goldens/amplitude.png | 1002 B | VALID |
-| amplitude_f60 | test-reports/goldens/amplitude_f60.png | 1004 B | VALID |
-| platform_f60 | test-reports/goldens/platform_f60.png | 1081 B | VALID |
-| combo | test-reports/goldens/combo.png | 4155 B | VALID |
-| combo_f60 | test-reports/goldens/combo_f60.png | 4155 B | VALID |
-| dynamic-isometric_f60 | test-reports/goldens/dynamic-isometric_f60.png | 3585 B | VALID |
-| hyperspace-roll_f60 | test-reports/goldens/hyperspace-roll_f60.png | 3912 B | VALID |
-| the-dungeon-puzzlers-lament | test-reports/goldens/the-dungeon-puzzlers-lament_f60.png | 2460 B | VALID |
-| the-hat-chooses-the-wizard | test-reports/goldens/the-hat-chooses-the-wizard_f60.png | 1654 B | VALID |
-| the-purple-night | test-reports/goldens/the-purple-night_f60.png | 1957 B | VALID |
-| fantasy-knight | test-reports/goldens/fantasy-knight.png | 21015 B | VALID |
-| fantasy-knight_f60 | test-reports/goldens/fantasy-knight_f60.png | 21015 B | VALID |
-
-**Verified (2026-11-03):** VCOUNT polling stall at 0x080182C6 for fantasy-knight (64.3% execution time). Vtable scan (commit b2dbee8) found 24 vtable targets + 31808 instructions visited — vtable dispatch is NOT the problem. For proposal_proposal-demo: completely different execution profile (no VCOUNT poll, zero VCOUNT reads). Golden is INVALID (580B segfault artifact) — 100% diff is meaningless until regenerated. Vtable scan found 8 targets, all transpiled correctly. Full L3 sweep: 86 pass, 4 fail, 1 inconclusive, 0 regressions.
-| cascade7 | test-reports/goldens/cascade7.png | 23672 B | VALID |
-| cascade7_f60 | test-reports/goldens/cascade7_f60.png | 23666 B | VALID |
-| song | test-reports/goldens/song.png | 1173 B | VALID |
-| song_f60 | test-reports/goldens/song_f60.png | 1173 B | VALID |
-| rates_f60 | test-reports/goldens/rates_f60.png | 1481 B | VALID |
-| redline_f60 | test-reports/goldens/redline_f60.png | 199 B | INVALID (segfault) |
-| pcmxx_f60 | test-reports/goldens/pcmxx_f60.png | 688 B | INVALID (segfault) |
-| blindjump_BlindJump | test-reports/goldens/blindjump_BlindJump.png | 4358 B | VALID |
-| blindjump_BlindJump_f60 | test-reports/goldens/blindjump_BlindJump_f60.png | 4358 B | VALID |
-| Skyland_f60 | test-reports/goldens/Skyland_f60.png | 4252 B | VALID |
-| proposal_proposal-demo_f60 | test-reports/goldens/golden_proposal_proposal-demo_f60.png | 580 B | VALID (mGBA capture of near-black intro frame, NOT a segfault artifact — verified Nov 4) |
-| proposal_proposal-demo_frame_60 | test-reports/goldens/golden_proposal_proposal-demo_frame_60.png | 580 B | VALID (regenerated Nov 3, pixel-identical to f60) |
-| celeste-classic-gba | test-reports/goldens/celeste-classic-gba_f60.png | NOT FOUND | MISSING |
-| minicraft_f60 | test-reports/goldens/minicraft_f60.png | 3034 B | VALID |
-| bpcore_BPCoreEngine | test-reports/goldens/bpcore_BPCoreEngine.png | 509 B | INVALID (segfault) |
-| FlashSpeedTestMB | test-reports/goldens/FlashSpeedTestMB.png | 1452 B | VALID |
-| FlashSpeedTestMB_f60 | test-reports/goldens/FlashSpeedTestMB_f60.png | 1452 B | VALID |
-| FlashSpeedTestROM | test-reports/goldens/FlashSpeedTestROM.png | 1526 B | VALID |
-| FlashSpeedTestROM_f60 | test-reports/goldens/FlashSpeedTestROM_f60.png | 1526 B | VALID |
-| armwrestler | test-reports/goldens/armwrestler.png | NOT FOUND | MISSING |
-| armwrestler_f60 | test-reports/goldens/armwrestler_f60.png | 1861 B | VALID |
-| armwrestler-gba-fixed_f60 | test-reports/goldens/armwrestler-gba-fixed_f60.png | 1749 B | VALID |
-| ARM_Any_f60 | test-reports/goldens/ARM_Any_f60.png | 318 B | INVALID (segfault) |
-| ARM_DataProcessing_f60 | test-reports/goldens/ARM_DataProcessing_f60.png | 322 B | INVALID (segfault) |
-| THUMB_Any_f60 | test-reports/goldens/THUMB_Any_f60.png | 317 B | INVALID (segfault) |
-| THUMB_DataProcessing_f60 | test-reports/goldens/THUMB_DataProcessing_f60.png | 322 B | INVALID (segfault) |
-| FuzzARM_f60 | test-reports/goldens/FuzzARM_f60.png | 322 B | INVALID (segfault) |
-| 128kb-boundary_f60 | test-reports/goldens/128kb-boundary_f60.png | 2828 B | VALID |
-| ram-access-timing_f60 | test-reports/goldens/ram-access-timing_f60.png | 879 B | INVALID (segfault) |
-| force-nseq-access_f60 | test-reports/goldens/force-nseq-access_f60.png | 1227 B | VALID |
-| cancel-irq-ie | test-reports/goldens/cancel-irq-ie.png | 1361 B | VALID |
-| cancel-irq-ie_f60 | test-reports/goldens/cancel-irq-ie_f60.png | 1361 B | VALID |
-| cancel-irq-if | test-reports/goldens/cancel-irq-if.png | 1238 B | VALID |
-| cancel-irq-if_f60 | test-reports/goldens/cancel-irq-if_f60.png | 1238 B | VALID |
-| cancel-irq-ime | test-reports/goldens/cancel-irq-ime.png | 1312 B | VALID |
-| cancel-irq-ime_f60 | test-reports/goldens/cancel-irq-ime_f60.png | 1312 B | VALID |
-| status-irq-dma_f60 | test-reports/goldens/status-irq-dma_f60.png | 595 B | INVALID (segfault) |
-| enhancedcontrolchecker_f60 | test-reports/goldens/enhancedcontrolchecker_f60.png | 1594 B | VALID |
-| test_f60 | test-reports/goldens/test_f60.png | 1405 B | VALID |
-| LinkCable_basic_f60 | test-reports/goldens/LinkCable_basic_f60.png | 606 B | INVALID (segfault) |
-| LinkCable_full_f60 | test-reports/goldens/LinkCable_full_f60.png | 2098 B | VALID |
-| LinkCable_stress_f60 | test-reports/goldens/LinkCable_stress_f60.png | 2068 B | VALID |
-| LinkUART_demo_f60 | test-reports/goldens/LinkUART_demo_f60.png | 900 B | INVALID (segfault) |
-| rtc-demo_f60 | test-reports/goldens/rtc-demo_f60.png | 490 B | INVALID (segfault) |
-| unsafe_f60 | test-reports/goldens/unsafe_f60.png | 730 B | INVALID (segfault) |
-| sprite-hmosaic | test-reports/goldens/sprite-hmosaic.png | 2131 B | VALID |
-| sprite-hmosaic_f60 | test-reports/goldens/sprite-hmosaic_f60.png | 2131 B | VALID |
-| sprite-hmosaic_regen | test-reports/goldens/sprite-hmosaic_regen.png | 2131 B | VALID |
-
----
-
-**Legend**: ✅ PASS · ❌ FAIL (diff ≥30% or timeout) · 🆕 ROM missing (not downloaded)
-
-**Total ROMs**: 91 — 88 ✅ PASS, 1 ❌ FAIL (dynamic-isometric), 1 INCONCLUSIVE (mode2)
-
-**Fixes applied this session**:
-- **F39** (SRAM base address): `memory.py` SRAM region corrected from `0x0A000000` → `0x0E000000` to match GBATEK + mGBA. Verified: `FlashSpeedTestMB.gba` runs clean (exit 0) with new base.
-- **F42** (Mode 5 rendering): `_render_mode5` in `ppu.py` now iterates all 160 rows (was 128) and fills pixels outside the 160×128 bitmap region with backdrop color (`palette[0]`). Regression: `stripes`, `mode3`, `mode4` all PASS at 0% diff.
-- **F14** (N/S-cycle timing): PERMANENTLY DEFERRED (KILL) — oracle verdict 92% confidence; violates all 5 runtime invariants. See roadmap.md §6.9.
-- **F40** (Link cable): DEFERRED — no ROM tests real transfer. Runtime exposes stub `LinkCable` class. See roadmap.md §6.10.
-- **F43** (write_u32 MMIO truncation): `memory.py` `write_u32` was masking values with `0xFFFF` for MMIO addresses, stripping the upper 16 bits of 32-bit writes. This caused DMA control words (e.g. `0xB6000000` to DMA1CNT at `0x040000C4`) to lose the enable bit (bit 15). Fixed: 32-bit MMIO writes now split into two 16-bit writes (lower→base, upper→base+2), matching GBA hardware. Verified: DMA1/DMA2 control registers now correctly receive `0xB600` (enable + sound FIFO DMA).
-
-**Note on bgpd.gba**: ✅ PASS (restored 2026-10-06 after F140 CFG data-as-code fix). Was briefly FAIL after F136 watchdog fix (timeout → completes but renders incorrectly). The F140 fix added `looks_like_data_safe` at three CFG builder sites, preventing data-as-code explosion that corrupted bgpd's function graph. Previously PASS at 0.0% diff (re-verified 2026-08-08) with three root causes fixed: (1) HBlank DMA burst behavior — `hblank_fire` in `dma.py` must call `_do_transfer` (full-count burst) not `_do_transfer_single`. (2) Mode 3 affine rendering — `_render_mode3` in `ppu.py` must read per-scanline BG2 affine snapshots. (3) VBlank gating — `step_scanline` in `ppu.py` must gate `hblank_fire()` to `vcount < 160`.
-
----
-
 ## CPU-Only Tests
 
 ### arm.gba
@@ -626,7 +487,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Expected Output**: Text output showing test results  
 **Transpiler Blockers**: None - fully working
 
-### 128kb-boundary.gba ✅ PASS
+### 128kb-boundary.gba ◐ MARGINAL
 **Suite**: agb (agbrs/agb)  
 **Source**: `https://github.com/agbrs/agb`  
 **Purpose**: Tests code execution at 128KB boundary  
@@ -637,7 +498,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Code at 128KB boundary
 - Branch across boundary
 **Expected Output**: Correct execution at boundary  
-**Verification Status**: ✅ PASS (Smoke test)
+**Verification Status**: ◐ MARGINAL (L3 sweep 20261125_094739, F501 clock-class)
 
 ### amplitude.gba ✅ PASS
 **Suite**: agb (agbrs/agb)  
@@ -652,7 +513,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Expected Output**: Correct amplitude values  
 **Verification Status**: ✅ PASS (Smoke test, agb framework)
 
-### basic-timing.gba ✅ PASS
+### basic-timing.gba ⏭️ INCONCLUSIVE
 **Suite**: agb (agbrs/agb)  
 **Source**: `https://github.com/agbrs/agb`  
 **Purpose**: Tests basic timing loops  
@@ -663,7 +524,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Timing loop
 - Cycle counting
 **Expected Output**: Correct timing behavior  
-**Verification Status**: ✅ PASS (Smoke test)
+**Verification Status**: ⏭️ INCONCLUSIVE (L3 sweep 20261125_094739, F501 clock-class)
 
 ### combo.gba ✅ PASS (L1, pending L3 regression)
 **Suite**: agb (agbrs/agb)  
@@ -677,7 +538,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Expected Output**: Correct combo behavior  
 **Verification Status**: ✅ PASS (L1: transpiles 958K lines, runs clean exit 0). Was falsely rejected at line-estimate gate (168K instructions × 15 = 2.5M > 2M limit). Commit 236569c lowered ESTIMATED_LINES_PER_INSTRUCTION from 15 to 8, unblocking transpile. L3 visual regression pending.
 
-### dynamic-isometric.gba ❌ FAIL (L3)
+### dynamic-isometric.gba ✅ PASS (L3)
 **Suite**: agb (agbrs/agb)  
 **Source**: `https://github.com/agbrs/agb`  
 **Purpose**: Tests dynamic isometric rendering  
@@ -688,25 +549,26 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Isometric projection
 - Dynamic updates
 **Expected Output**: Correct isometric rendering  
-**Verification Status**: ❌ FAIL (L3 visual, 2026-11-10). 100% diff — white screen (507 bytes vs 3585-byte golden).
-- Previous: FAIL (hang/infinite loop — Halt wakeup PC was wrong, fixed by commit 5b4515e)
-- Current: FAIL L3 100% (executes without hang, but white screen)
-- **Root cause (updated 2026-11-10)**: divergent init branch. The `& !3` PC alignment bug is NOT the primary cause — applying spec-correct `& !1` improves dyniso (100%→42.51% diff) but doesn't fully fix it, and F407 is PARKED. The real root cause involves codegen control flow differences (indirect call resolution, execution order, display-mode state machine divergence).
+**Verification Status**: ✅ PASS (L3 visual, 2026-11-20, commit 969fa54 + aa4e770). Pixel-exact.
+- **Resolved (2026-11-20)**: two independent causes — semi-transparent OBJs drawn opaque (140 px) and inverted sprite draw order (the remaining 28 px). Pixel-exact after both.
 - **False PASS discovery (2026-11-10)**: dynamic-isometric was previously marked PASS but was a false PASS — all-white output matched an all-white golden.
-- Next investigation: divergent init branch (F388)
+- **BL/BLX fix (commit a1ba0ae, 2026-11-16)**: 4-byte Thumb BL/BLX instructions were stubbed as no-ops in the fallback interpreter (`cpu.py:1004-1005`). Fixed with proper ARMv4T encoding.
+- **Result after fix**: Canary ROMs PASS (no regression). dynamic-isometric went from 10.86% diff to 100% diff — the previous 10.86% was a false positive.
+- **Root cause (updated 2026-11-18)**: F420-GapD/F420-GapE — entry into IWRAM is via the IRQ vector `0x03000198`, installed by the store at `0x080000C8`; the alias table now detects the CpuSet copy but `cfg.rs:1825` filters out the IWRAM handler. The IWRAM-resident state machine is unreachable by static BFS.
+- Next: F420-GapD/E implementation.
 
-### exact-timing.gba ✅ PASS
-**Suite**: agb (agbrs/agb)  
-**Source**: `https://github.com/agbrs/agb`  
-**Purpose**: Tests exact timing requirements  
-**MMIO Registers Used**: None  
+### exact-timing.gba ◐ MARGINAL
+**Suite**: hw-test (nba-emu/hw-test, compiled against devkitPro libgba — ROM header title "dkARM")  
+**Source**: `https://github.com/nba-emu/hw-test` (local copy: `test_roms/sources/hw-test/archive/ppu/exact-timing/`)  
+**Purpose**: Tests exact display-timing requirements (video-transfer DMA, HBlank flags, VCOUNT, HBlank DMA, HBlank IRQ)  
+**MMIO Registers Used**: VCOUNT (0x04000006), timers (0x0400010x), DMA3 (0x040000D4-D C)  
 **Instructions Used**: LDR, STR, B, CMP, SUB  
 **Video Mode**: None  
 **Features Required**:
 - Precise timing
 - Cycle-accurate operations
 **Expected Output**: Correct exact timing  
-**Verification Status**: ✅ PASS (Smoke test)
+**Verification Status**: ◐ MARGINAL (L3 sweep 20261125_094739, F501 clock-class)
 
 ### start-delay.gba ✅ PASS
 **Suite**: agb (agbrs/agb)  
@@ -721,7 +583,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Expected Output**: Correct start delay behavior  
 **Verification Status**: ✅ PASS (Smoke test, agb framework)
 
-### haltcnt.gba ✅ PASS
+### haltcnt.gba ⏭️ INCONCLUSIVE
 **Suite**: agb (agbrs/agb)  
 **Source**: `https://github.com/agbrs/agb`  
 **Purpose**: Tests HALT and stop mode control  
@@ -732,7 +594,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - HALT instruction
 - Stop mode
 **Expected Output**: Correct halt behavior  
-**Verification Status**: ✅ PASS (Smoke test)
+**Verification Status**: ⏭️ INCONCLUSIVE (L3 sweep 20261125_094739, F501 clock-class)
 
 ### helloAudio.gba ✅ PASS
 **Suite**: agb (agbrs/agb)  
@@ -800,7 +662,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - EWRAM access
 - Timing verification
 **Expected Output**: Correct RAM timing  
-**Verification Status**: ✅ PASS (Smoke test)
+**Verification Status**: ◐ MARGINAL (L3 sweep 20261125_094739, F501 clock-class)
 
 ### the-dungeon-puzzlers-lament.gba ✅ PASS
 **Suite**: agb (agbrs/agb)  
@@ -839,11 +701,9 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Game loop
 - Rendering
 **Expected Output**: Playable game demo  
-**Verification Status**: ✅ PASS (L3 visual, 2026-10-29). Fixed by SPSR=0 guard.
-- Previous: FAIL L3 30.96% (register corruption)
-- Current: PASS L3 0.17% diff
-- Root cause: `POP {PC}` in Supervisor mode restores CPSR from SPSR_svc. SPSR_svc was 0 (uninitialized — `_swi_exception_entry` is dead code and never saves CPSR). Restoring CPSR=0 sets mode=0x00 (invalid) and ARM mode, corrupting all registers.
-- Fix: guard `if new_cpsr != 0:` before restoring CPSR from SPSR in POP {PC} handler (`arm7tdmi.py:1822` in `exec_thumb_pop`). SPSR=0 is never valid on real ARM hardware.
+**Verification Status**: ✅ PASS (L3 visual, 2026-11-20, commit b57f58b).
+- Fixed by unmasking the Thumb format-5 PC base (spec-correct per mGBA `isa-thumb.c:251-255`) together with the fallback interpreter's swapped LDRH/LDSH opcodes; held after the change.
+- Root cause: Regression from SPSR=0 guard fix — the guard now prevents CPSR restoration in legitimate cases, causing rendering divergence.
 
 ---
 
@@ -1023,7 +883,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - IRQ timing
 - Delay between IRQ request and handler execution
 **Expected Output**: Text output showing IRQ timing test results  
-**Status**: ✅ PASS (per-instruction IRQ delivery fix, commit 411cc51)
+**Status**: MARGINAL 12.24% diff (2026-11-23). History: the 2026-11-12 PASS was a false read; the honest chain is one-line INCONCLUSIVE (trapped in the chunk NOP-sled spin under invalid mode 0x00) → after the disassembler MRS Rd-guard fix (commit 5194ee8) the ROM runs all test cycles and prints a full ~10-line log in the same layout as the golden. Residual: printed capture values/format diverge (`3F3FFEED`-style hex32 tokens vs the golden's short `96`/`92`-style values, `no interrupt` duplicated within rows) — open as F492 next layer.
 
 ### irq-delay.gba ✅ PASS
 **Suite**: agb (agbrs/agb)  
@@ -1073,7 +933,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - IE register manipulation
 - IRQ cancellation
 **Expected Output**: No IRQ triggered when IE is cleared  
-**Verification Status**: ✅ PASS (Smoke test)
+**Verification Status**: ◐ MARGINAL (L3 sweep 20261125_094739, F501 clock-class)
 
 ### cancel-irq-if.gba ✅ PASS
 **Suite**: agb (agbrs/agb)  
@@ -1161,7 +1021,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Expected Output**: Visual effect triggered by DMA  
 **Verification Status**: ✅ PASS (Smoke test)
 
-### dispcnt-latch.gba ✅ PASS
+### dispcnt-latch.gba ◐ MARGINAL
 **Suite**: agb (agbrs/agb)  
 **Source**: `https://github.com/agbrs/agb`  
 **Purpose**: Tests DISPCNT register latch behavior  
@@ -1203,7 +1063,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Expected Output**: Correct latching of DMA registers  
 **Verification Status**: ✅ PASS (Smoke test)
 
-### reload.gba ✅ PASS
+### reload.gba ◐ MARGINAL
 **Suite**: agb (agbrs/agb)  
 **Source**: `https://github.com/agbrs/agb`  
 **Purpose**: Tests DMA reload behavior  
@@ -1299,7 +1159,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Expected Output**: Green color swap pattern  
 **Verification Status**: ✅ PASS (mGBA golden comparison, 0.0% diff)
 
-### mode2.gba ❌ INCONCLUSIVE (F369 pending)
+### mode2.gba ◐ MARGINAL (F420-GapC(b))
 **Suite**: agb (agbrs/agb)  
 **Source**: `https://github.com/agbrs/agb`  
 **Purpose**: Tests Mode 2 (affine background) rendering  
@@ -1313,7 +1173,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Features Required**:
 - Affine background matrix setup
 **Expected Output**: Affine transformed background  
-**Verification Status**: ❌ INCONCLUSIVE (all-black output vs golden with 20% content). Golden is VALID. **Root cause: codegen gap** — the ROM's instructions that set BG2/BG3 affine registers (BG2PA-PD, BG2X, BG2Y) are missing from the transpiled output. The transpiled code zeroes these at init but the setup code is not discovered by the CFG builder (likely indirect call gap). With affine matrix = all zeros, all screen coordinates map to texel (0,0), producing all-backdrop output. F369 pending.
+**Verification Status**: ◐ MARGINAL (L3 visual, 2026-11-20, commits 2e3a1e5 / 08c2d91 / 84236c7; regressed in sweep 20261125_094739, F501 clock-class). The blank output was an ordering bug — the renderer sampled VRAM before HBlank DMA ran. Fixed by rendering after `hblank_fire` and delivering the burst as mGBA's measured drifting two-scanline split.
 
 
 ### mode3.gba ✅ PASS (0.0% diff)
@@ -1346,7 +1206,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Expected Output**: Full-screen bitmap pattern  
 **Verification Status**: ✅ PASS (mGBA golden comparison, 0.0% diff)
 
-### sprite-hmosaic.gba ✅ PASS
+### sprite-hmosaic.gba ◐ MARGINAL
 **Suite**: agb (agbrs/agb)  
 **Source**: `https://github.com/agbrs/agb`  
 **Purpose**: Tests sprite horizontal mosaic effect  
@@ -1360,7 +1220,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Sprite rendering
 - Horizontal mosaic effect
 **Expected Output**: Sprites with horizontal mosaic distortion  
-**Verification Status**: ✅ PASS (mGBA golden comparison)
+**Verification Status**: ◐ MARGINAL (L3 sweep 20261125_094739, F501 clock-class)
 
 ### vram-mirror.gba ✅ PASS
 **Suite**: agb (agbrs/agb)  
@@ -1390,7 +1250,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Sound register access
 - DMA for audio
 **Expected Output**: Audio playback  
-**Status**: ✅ PASS - DMA audio FIFO A/B implemented
+**Status**: ◐ MARGINAL — DMA audio FIFO A/B implemented; output prints ~8 more lines than golden by frame 60 (rate divergence, F501 member). [sweep 20261124_123257 marginal]
 
 ---
 
@@ -1475,7 +1335,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Expected Output**: Test results  
 **Transpiler Blockers**: Partial - depends on feature
 
-### proposal_proposal-demo.gba ✅ PASS (per-ROM golden frame 80)
+### proposal_proposal-demo.gba ◐ MARGINAL (per-ROM golden frame 80)
 **Suite**: proposal_demo  
 **Source**: `test_roms/roms/proposal_proposal-demo.gba`  
 **Purpose**: Sprite and mode0 demo with audio  
@@ -1490,7 +1350,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Mode 0 background
 - Audio playback
 **Expected Output**: Sprite animation with audio  
-**Verification Status**: ✅ PASS (per-ROM golden frame 80, 5.7% diff, timing compensation)
+**Verification Status**: ◐ MARGINAL (per-ROM golden `golden_proposal_proposal-demo_frame_80.png`, 7.94% diff, phase-class band shift F501). Note: golden renamed from bare off-spec name to canonical `golden_proposal_proposal-demo_frame_80.png`.
 
 ### FlashSpeedTestROM.gba ✅ VERIFIED
 **Suite**: gba-flash-speed-test  
@@ -1538,7 +1398,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 **Expected Output**: Game startup screen with title and menu  
 **Verification Status**: ✅ PASS — Verified headless (60 frames, no crash, screenshot generated). Confirms Mode 0 rendering, sprites, audio, and procedural generation pipeline. 108,647 lines of Python generated. 34 fallback calls in first 60 frames.
 
-### cascade7.gba ✅ FIXED
+### cascade7.gba ◐ MARGINAL
 **Suite**: gba-cascade7  
 **Source**: `https://github.com/mick-schroeder/gba-cascade7/releases/tag/v1.0.0`  
 **Purpose**: Sprite cascade demo  
@@ -1552,9 +1412,9 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Mode 0 background
 - Audio playback
 **Expected Output**: Cascade sprite animation  
-**Verification Status**: ✅ PASS (2026-09-14). Fixed by `ic += _steps` in `game_loop.py:487/497/640/650`. Root cause: fallback interpreter executed CPU instructions but never advanced the instruction counter, causing the main loop to never advance scanlines (timeout/hang).
+**Verification Status**: ◐ MARGINAL (L3 sweep 20261125_094739, F501 clock-class; previously PASS 2026-09-14). Fixed by `ic += _steps` in `game_loop.py:487/497/640/650`. Root cause: fallback interpreter executed CPU instructions but never advanced the instruction counter, causing the main loop to never advance scanlines (timeout/hang).
 
-### fantasy-knight.gba ❌ FAIL
+### fantasy-knight.gba ◐ MARGINAL
 **Suite**: fantasy_knight  
 **Source**: manual  
 **Purpose**: Knight action game demo  
@@ -1562,15 +1422,15 @@ transpiled output against them — results are meaningless. Regenerate with:
 - PPU registers
 - Interrupt registers (IE, IF, IME)
 **Instructions Used**: ARM/Thumb with IRQ handling  
-**Video Mode**: Mode 0 (text tiles)  
+**Video Mode**: Mode 1 (BG2 affine)  
 **Features Required**:
 - Sprite rendering
 - IRQ handling
 - Audio playback
 **Expected Output**: Knight game demo  
-**Verification Status**: ❌ FAIL (97.18% diff — VCOUNT polling stall, timing model limitation)
+**Verification Status**: ◐ MARGINAL (L3 visual, 14.33% diff, sweep run_20261125_094739, 2026-11-25). F518 landed 5 PPU fixes + affine off-by-one (0b74e82): Mode 1 BG2 color-0 transparency, affine BPP from BGxCNT bit 7, mid-frame refx/refy reset, Mode 2 affine transparency, affine off-by-one matching mGBA's `tex_x = (sx + mx * dx) >> 8` formula. Remaining diff is F501 timing — rotation angle offset from flat timing model.
 
-### Skyland.gba ✅ PASS
+### Skyland.gba ◐ MARGINAL
 **Suite**: skyland_beta  
 **Source**: `https://github.com/evanbowman/skyland-beta`  
 **Purpose**: Sky land game demo  
@@ -1582,7 +1442,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Complex game logic
 - Audio playback
 **Expected Output**: Sky land game demo  
-**Verification Status**: ✅ PASS — Fixed by CFG IWRAM pass limit reduction + zero-run detection (F82). 207K lines generated. Root cause: IWRAM pass was exploring too many .data copy mappings.
+**Verification Status**: ◐ MARGINAL — Fixed by CFG IWRAM pass limit reduction + zero-run detection (F82). 207K lines generated. Root cause: IWRAM pass was exploring too many .data copy mappings.
 
 ### blindjump_BlindJump.gba ✅ PASS
 **Suite**: blind_jump_portable  
@@ -1599,7 +1459,7 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Audio playback
 - Link cable (optional)
 **Expected Output**: Blind jump game demo  
-**Verification Status**: ✅ PASS — Fixed by F54 (Thumb format-7 selector bits 11-9) + F12 (DISPSTAT read uses MMIO buffer). 9.39% diff vs golden. Size tracked as F64.
+**Verification Status**: ◐ MARGINAL 7.93% diff vs golden (run_20261123_124529); was 9.39%. Historical fixes that got it under the old 30% bar: F54 (Thumb format-7 selector bits 11-9) + F12 (DISPSTAT read uses MMIO buffer). Dropped to MARGINAL when the bar tightened to 5% (F457); improved 9.39 -> 7.93 with F498's per-step interpreter IRQ delivery. Size tracked as F64.
 
 ### gbarcade_gbarcade_v0.1.4.gba ✅ PASS (L3)
 **Suite**: gba_gbarcade  
@@ -1622,9 +1482,8 @@ transpiled output against them — results are meaningless. Regenerate with:
 - Fix: System mode SP 0x03007F00 → 0x03007FE0 (GBA BIOS default)
 - Audio playback
 **Expected Output**: Arcade demo running  
-**Verification Status**: ❌ FAIL (L3 visual, 2026-10-28). **Major progress: no longer hangs**. 
-- Previous: FAIL 41.68% (hang during init — IWRAM memcpy loop)
-- Current: FAIL 40.91% (executes to completion, missing sprites — 5 vs 20 colors)
+**Verification Status**: ✅ PASS (L3 visual, 2026-11-20).
+- History: FAIL 41.68% (hang during init — IWRAM memcpy loop) → FAIL 40.91% (missing sprites) → PASS.
 - Root cause fixed: IRQ return check missing Thumb +2 offset (commit 325784c). IWRAM 0x03000044 memcpy loop eliminated.
 - Remaining issue: missing sprites at frame 60 (5 vs 20 colors)
 - Next investigation: OAM/sprite rendering
@@ -1711,7 +1570,7 @@ These ROMs are from the `gba-tests` suite. They display pass/fail text on screen
 **Expected Output**: Full link cable test suite  
 **Verification Status**: ✅ PASS (ScreenshotGolden, L2/L3 verified)
 
-### LinkCable_stress.gba ✅
+### LinkCable_stress.gba ◐
 **Suite**: gba-link-connection  
 **Source**: `https://github.com/afska/gba-link-connection`  
 **Purpose**: Stress test for link cable communication  
@@ -1892,77 +1751,77 @@ These ROMs are from the `gba-tests` suite. They display pass/fail text on screen
 | PPU rendering | shades.gba, stripes.gba, helloWorld.gba, hello_world.gba, bgx.gba | ✅ Verified (5 ROMs, all pixel-match mGBA golden) |
 | PPU rendering | hello.gba | ✅ Verified (in L3 golden set) |
 | PPU rendering | other ROMs | ✅ Verified (88 ROMs pass L3 golden comparison) |
-| PPU timing | line_timing.gba, lyc_midline.gba | ✅ line_timing PASS (26.89% diff, F14b fix); lyc_midline PASS |
-| IRQ handling | isr.gba, if_ack.gba, irq_delay | ✅ Working (irq_delay PASS after per-instruction IRQ delivery fix) |
+| PPU timing | line_timing.gba, lyc_midline.gba | ◐ line_timing MARGINAL (26.89% diff, F501 clock-class); lyc_midline PASS |
+| IRQ handling | isr.gba, if_ack.gba, irq_delay | ✅ Working (isr/if_ack PASS; irq_delay MARGINAL after per-instruction IRQ delivery fix, F501 clock-class) |
 | DMA transfers | dma_priority.gba, window_midframe.gba, bgx.gba | ✅ Working |
 | Timer | timer_change.gba | ✅ Working |
 | Keypad | enhancedcontrolchecker.gba, joypad.gba | ✅ Working |
 | Audio | redline.gba, helloAudio.gba, test.gba | ✅ Working |
 | DMA Audio (FIFO) | song.gba, rates.gba | ✅ Working |
-| Save types | sram.gba, flash64.gba, flash128.gba, none.gba | ✅ Working |
+| Save types | sram.gba, flash64.gba, flash128.gba, none.gba | ◐ SRAM only (F445) |
 | Memory access | memory.gba | ✅ Working |
-| RTC | rtc-demo.gba | ✅ Working |
+| RTC | rtc-demo.gba | ❌ Not working (RTC model exists in rtc.py but codegen never instantiates it — dead code) |
 
 ---
 
 ## Transpiler Status
 
-All 91 test ROMs transpile to syntactically valid Python with **0 instruction parsing failures**. As of 2026-11-12: 88 PASS L3, 1 FAIL (dynamic-isometric), 1 INCONCLUSIVE (mode2), 0 SKIP.
+All 91 test ROMs transpile to syntactically valid Python with **0 instruction parsing failures**. As of 2026-11-25: 74 PASS L3 (≤5% diff), 15 MARGINAL (5-30% diff), 0 FAIL, 2 INCONCLUSIVE (mode2, pcmxx), 0 SKIP.
 
-**Note**: "Status" column below shows test-suite verification level. `✅ PASS` = passes L3 golden comparison. `❌ FAIL` = failed visual comparison (all architecture-blocked). `❓ INCONCLUSIVE` = cannot verify (architecture-blocked). Zero SKIP ROMs remain (V1 milestone complete).
+**Note**: "Status" column below shows test-suite verification level. `✅ PASS` = ≤5% diff vs mGBA golden. `◐ MARGINAL` = 5-30% diff (F501 clock-class timing cluster). `❌ FAIL` = >30% diff. `❓ INCONCLUSIVE` = cannot verify. Zero SKIP ROMs (ZERO-SKIP policy, rule 35).
 
 **Compatibility Matrix**
 
 | ROM | Stubs | Lines | Visual Status |
 |-----|-------|-------|---------------|
-| ARM_Any.gba | 0 | 75878 | ✅ PASS |
-| ARM_DataProcessing.gba | 0 | 74253 | ✅ PASS |
-| FuzzARM.gba | 0 | 74886 | ✅ PASS |
-| THUMB_Any.gba | 0 | 74096 | ✅ PASS |
-| THUMB_DataProcessing.gba | 0 | 71187 | ✅ PASS |
-| arm.gba | 0 | 3977 | ✅ (0.14% diff, PASS) |
-| armwrestler-gba-fixed.gba | 0 | 6060 | ✅ PASS |
-| armwrestler.gba | 0 | 6070 | ✅ PASS |
-| bgpd.gba | 0 | 580 | ✅ (PASS — restored after F140 CFG data-as-code fix; 0.0% diff) |
-| bgx.gba | 0 | 514 | ✅ (0.0% diff, PASS — Mode 3 affine BG2 + HBlank DMA) |
-| bios.gba | 0 | 1238 | ✅ (1.06% diff, PASS) |
-| cond_invalid.gba | 0 | 1265 | ✅ (1.12% diff, PASS) |
-| dma_priority.gba | 0 | 1495 | ✅ PASS |
-| enhancedcontrolchecker.gba | 0 | 28937 | ✅ PASS |
-| flash128.gba | 0 | 2004 | ✅ (0.02% diff, PASS) |
-| flash64.gba | 0 | 1871 | ✅ (0.02% diff, PASS) |
-| greenswap.gba | 0 | 2848 | ✅ (0.0% diff, PASS — fixed by Phase 3 fallback-interpreter mode-switch fix, 2026-08-03) |
-| hello.gba | 0 | 1010 | ✅ (0.0% diff vs golden, frame 60) |
-| helloAudio.gba | 0 | 476183 | ✅ (0% diff, PASS — F45 SWI halt + IRQ IF clear fix, 2026-08-12) |
-| helloWorld.gba | 0 | 4510 | ✅ (0.0% diff vs golden, frame 60) |
-| hello_world.gba | 0 | 1313 | ✅ (0.1% diff vs golden, frame 60; display enables at frame ≥3) |
-| if_ack.gba | 0 | 1315 | ✅ (2.28% diff, PASS) |
-| irq_delay.gba | 0 | 2225 | ✅ (PASS — per-instruction IRQ delivery fix, commit 411cc51) |
-| isr.gba | 0 | 1557 | ✅ PASS |
-| joypad.gba | 0 | 1567 | ✅ (3.48% diff, PASS) |
-| line_timing.gba | 0 | 1374 | ✅ (26.89% diff, PASS — F14b codegen SWI halt block-break fix, 2026-09-01; HALT wake-up fix a84e8a0 resolved stuck CPU) |
-| lyc_midline.gba | 0 | 1433 | ✅ PASS (L3, HBlank fix, commit be7677b) |
-| memory.gba | 0 | 1345 | ✅ (1.06% diff, PASS) |
-| mode2.gba | 0 | 2452 | ❌ INCONCLUSIVE (all-black output, F369 pending — CFG misses affine register setup) |
-| mode3.gba | 0 | — | ✅ (PASS — 0.0% diff, commit 0f2ca5e, 2026-10-26) |
-| mode4.gba | 0 | — | ✅ PASS (0f2ca5e, 2026-10-26) |
-| nes.gba | 0 | 1199 | ✅ (0.75% diff, PASS — 2026-08-11. Full-screen white output matches mGBA. Prior FAIL status was stale.) |
-| none.gba | 0 | 1142 | ✅ (1.06% diff, PASS) |
-| pcmxx.gba | 0 | 1385 | ✅ PASS |
-| rates.gba | 0 | 3314880 | ✅ PASS (3.65% diff, 2026-08-11) — requires --frame=200 --max-instrs=50000000; renders 3 colors (blue/green/dark-green) matching mGBA golden |
-| redline.gba | 0 | 871 | ✅ (1.25% diff, PASS) |
-| retAddr.gba | 0 | 3208 | ✅ (0.78% diff, PASS) |
-| rtc-demo.gba | 0 | 28167 | ✅ PASS |
-| shades.gba | 0 | 693 | ✅ (100% golden) |
-| sprite-hmosaic.gba | 0 | 2492 | ✅ PASS |
-| sram.gba | 0 | 1315 | ✅ (1.06% diff, PASS) |
-| stripes.gba | 0 | 682 | ✅ (100% golden) |
-| test.gba | 0 | 28851 | ✅ PASS |
-| thumb.gba | 0 | 1806 | ✅ (0.68% diff, PASS) |
-| timer_change.gba | 0 | 1299 | ✅ PASS |
-| unsafe.gba | 0 | 1174 | ✅ (0.06% diff, PASS) |
-| vram-mirror.gba | 0 | — | ✅ (PASS — 0.02% diff, SWI SPSR fix) |
-| window_midframe.gba | 0 | 978 | ✅ (0.0% diff, PASS — VCount IRQ snapshot recapture fix, 2026-09-17; HALT wake-up fix a84e8a0 resolved stuck CPU) |
+| ARM_Any.gba | 0 | 75878 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| ARM_DataProcessing.gba | 0 | 74253 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| FuzzARM.gba | 0 | 74886 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| THUMB_Any.gba | 0 | 74096 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| THUMB_DataProcessing.gba | 0 | 71187 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| arm.gba | 0 | 3977 |                   ✅ (0.14% diff, PASS) [sweep 20261125_094739 pass] |
+| armwrestler-gba-fixed.gba | 0 | 6060 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| armwrestler.gba | 0 | 6070 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| bgpd.gba | 0 | 580 |                   ✅ (PASS — restored after F140 CFG data-as-code fix; 0.0% diff) [sweep 20261125_094739 pass] |
+| bgx.gba | 0 | 514 |                   ✅ (0.0% diff, PASS — Mode 3 affine BG2 + HBlank DMA) [sweep 20261125_094739 pass] |
+| bios.gba | 0 | 1238 |                   ✅ (1.06% diff, PASS) [sweep 20261125_094739 pass] |
+| cond_invalid.gba | 0 | 1265 |                   ✅ (1.12% diff, PASS) [sweep 20261125_094739 pass] |
+| dma_priority.gba | 0 | 1495 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| enhancedcontrolchecker.gba | 0 | 28937 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| flash128.gba | 0 | 2004 |                   ✅ (0.02% diff, PASS) [sweep 20261125_094739 pass] |
+| flash64.gba | 0 | 1871 |                   ✅ (0.02% diff, PASS) [sweep 20261125_094739 pass] |
+| greenswap.gba | 0 | 2848 |                   ✅ (0.0% diff, PASS — fixed by Phase 3 fallback-interpreter mode-switch fix, 2026-08-03) [sweep 20261125_094739 pass] |
+| hello.gba | 0 | 1010 |                   ✅ (0.0% diff vs golden, frame 60) [sweep 20261125_094739 pass] |
+| helloAudio.gba | 0 | 476183 |                   ✅ (0% diff, PASS — F45 SWI halt + IRQ IF clear fix, 2026-08-12) [sweep 20261125_094739 pass] |
+| helloWorld.gba | 0 | 4510 |                   ✅ (0.0% diff vs golden, frame 60) [sweep 20261125_094739 pass] |
+| hello_world.gba | 0 | 1313 |                   ✅ (0.1% diff vs golden, frame 60; display enables at frame ≥3) [sweep 20261125_094739 pass] |
+| if_ack.gba | 0 | 1315 |                   ✅ (2.28% diff, PASS) [sweep 20261125_094739 pass] |
+| irq_delay.gba | 0 | 2225 |                   ◐ MARGINAL (per-instruction IRQ delivery fix, commit 411cc51; F501 clock-class) [sweep 20261125_094739 marginal] |
+| isr.gba | 0 | 1557 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| joypad.gba | 0 | 1567 |                   ✅ (3.48% diff, PASS) [sweep 20261125_094739 pass] |
+| line_timing.gba | 0 | 1374 |                   ◐ (26.89% diff, PASS — F14b codegen SWI halt block-break fix, 2026-09-01; HALT wake-up fix a84e8a0 resolved stuck CPU) [sweep 20261125_094739 marginal] |
+| lyc_midline.gba | 0 | 1433 |                   ✅ PASS (L3, HBlank fix, commit be7677b) [sweep 20261125_094739 pass] |
+| memory.gba | 0 | 1345 |                   ✅ (1.06% diff, PASS) [sweep 20261125_094739 pass] |
+| mode2.gba | 0 | 2452 |                   ◐ INCONCLUSIVE (20% diff, blank output — alias table fires, PPU render divergence, F420-GapC(b)) [sweep 20261125_094739 marginal] |
+| mode3.gba | 0 | — |                   ✅ (PASS — 0.0% diff, commit 0f2ca5e, 2026-10-26) [sweep 20261125_094739 pass] |
+| mode4.gba | 0 | — |                   ✅ PASS (0f2ca5e, 2026-10-26) [sweep 20261125_094739 pass] |
+| nes.gba | 0 | 1199 |                   ✅ (0.75% diff, PASS — 2026-08-11. Full-screen white output matches mGBA. Prior FAIL status was stale.) [sweep 20261125_094739 pass] |
+| none.gba | 0 | 1142 |                   ✅ (1.06% diff, PASS) [sweep 20261125_094739 pass] |
+| pcmxx.gba | 0 | 1385 |                   ◐ MARGINAL [sweep 20261125_094739 marginal] |
+| rates.gba | 0 | 3314880 |                   ✅ PASS (3.65% diff, 2026-08-11) — requires --frame=200 --max-instrs=50000000; renders 3 colors (blue/green/dark-green) matching mGBA golden [sweep 20261125_094739 pass] |
+| redline.gba | 0 | 871 |                   ✅ (1.25% diff, PASS) [sweep 20261125_094739 pass] |
+| retAddr.gba | 0 | 3208 |                   ✅ (0.78% diff, PASS) [sweep 20261125_094739 pass] |
+| rtc-demo.gba | 0 | 28167 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| shades.gba | 0 | 693 |                   ✅ (100% golden) [sweep 20261125_094739 pass] |
+| sprite-hmosaic.gba | 0 | 2492 |                   ◐ MARGINAL [sweep 20261125_094739 marginal] |
+| sram.gba | 0 | 1315 |                   ✅ (1.06% diff, PASS) [sweep 20261125_094739 pass] |
+| stripes.gba | 0 | 682 |                   ✅ (100% golden) [sweep 20261125_094739 pass] |
+| test.gba | 0 | 28851 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| thumb.gba | 0 | 1806 |                   ✅ (0.68% diff, PASS) [sweep 20261125_094739 pass] |
+| timer_change.gba | 0 | 1299 |                   ✅ PASS [sweep 20261125_094739 pass] |
+| unsafe.gba | 0 | 1174 |                   ✅ (0.06% diff, PASS) [sweep 20261125_094739 pass] |
+| vram-mirror.gba | 0 | — |                   ✅ (PASS — 0.02% diff, SWI SPSR fix) [sweep 20261125_094739 pass] |
+| window_midframe.gba | 0 | 978 |                   ✅ (0.0% diff, PASS — VCount IRQ snapshot recapture fix, 2026-09-17; HALT wake-up fix a84e8a0 resolved stuck CPU) [sweep 20261125_094739 pass] |
 
 ### gba-frame-test.gba
 **Suite**: veikkos/gba-frame-test

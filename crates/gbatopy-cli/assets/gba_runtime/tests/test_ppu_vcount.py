@@ -26,6 +26,7 @@ class MockDMA:
     """Mock DMA controller for testing."""
     def hblank_fire(self, vcount):
         pass
+    def custom_fire(self): pass
     
     def vblank_fire(self):
         pass

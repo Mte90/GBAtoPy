@@ -111,7 +111,7 @@ The output is a single `.py` file with all runtime code inlined. The only extern
 | Component | Status | Notes |
 |-----------|--------|-------|
 | Rust pipeline | ✅ Builds | Zero compiler warnings |
-| Disassembler | ✅ Working | ~100% ARM/Thumb coverage |
+| Disassembler | ✅ Working | 42 ARM and 51 Thumb encodings have handlers; per-ROM usage is measurable with `python3 scripts/verify/coverage_tracker.py <transpiled.py>` |
 | Python generation | ✅ Working | All 91 ROMs produce valid Python |
 | Memory map | ✅ Working | Full GBA memory layout with mirrors |
 | CPU core | ✅ Working | Code-gen generates Python functions; runtime uses PyBoyAdvance modules; STMFD/LDMFD register order bug FIXED (enhancedcontrolchecker PASSES) |

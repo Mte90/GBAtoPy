@@ -8,6 +8,26 @@
 
 ---
 
+## Runtime Invariants (DO NOT VIOLATE)
+
+Established after multi-session debugging. Violating reintroduces solved bugs.
+
+1. **Fallback interpreter = pure CPU executor.** `_interp_fallback` in `pipeline_cmd.rs` executes CPU instructions only — NEVER calls `step_scanline()`. Violating causes DMA double-stepping.
+   **Codegen:** the fallback interpreter budget for IWRAM code must NOT exceed `instr_per_scanline` — a large budget (e.g., 100000) blocks VBlank IRQ delivery by running too long without returning to the main loop.
+2. **Main loop is instruction-counted.** PPU advances one scanline per `instr_per_scanline` CPU instructions.
+   **Codegen:** the dispatch loop template must use the same per-scanline budget for IWRAM code as for ROM code. No special-casing IWRAM with a larger budget.
+3. **No step_scanline in memory reads.** `read_u16`/`read_u32`/`read_u64` must NEVER call `step_scanline()`.
+4. **HBlank/VBlank DMA = full-count burst on first trigger.** `hblank_fire()` and `vblank_fire()` call `_do_transfer()`, NOT `_do_transfer_single()`.
+5. **Per-scanline affine snapshots.** `step_scanline(capture_snapshot=True)` captures BG2PA/PB/PC/PD/X/Y BEFORE DMA fires. Fallback interpreter calls `step_scanline(capture_snapshot=False)`.
+6. **All memory regions must be zero-initialized at construction.** `memory.py` must use `[0] * SIZE` for VRAM, Palette RAM, OAM, IWRAM, EWRAM. Debug patterns like `[(i%256) for i in range(SIZE)]` left in production cause uninitialized tiles to decode to non-zero palette indices → black screens.
+   **Codegen:** must NOT emit pre-loading code that writes ROM-extracted data into VRAM/palette at init. The asset extractor's `is_valid_4bpp_tile` heuristic is too loose (accepts ARM code as tiles) — do not trust it. VRAM/palette start zeroed on real hardware.
+7. **All instruction/SWI dispatch tables must be single-source.** Two SWI dispatchers existed (cpu.py:_arm_swi with 4 handlers, arm7tdmi.py:swi_handler with 32). The fast-path CPU silently dropped CpuSet/CpuFastSet. There must be ONE dispatch table for SWI instructions, shared by both the fast-path and fallback interpreters.
+8. **PPU `forced_blank` must track DISPCNT bit 7 live.** `ppu.py` maintains `self.forced_blank` as the authoritative field; code that reads `self.dispcnt & 0x0080` uses a stale cached value (initialized to 0x0480 and never updated). This caused a GLOBAL white-screen regression — every ROM rendered blank. All forced-blank checks must read `self.forced_blank`, not `self.dispcnt`.
+9. **IRQ entry LR must include the T bit, and all PC-writing codegen paths must mask bit 0.** On ARM, bit 0 of a PC value is the Thumb (T) state flag. The IRQ entry LR must be `((registers[15] + 4) & 0xFFFFFFFF) | (1 if cpsr['t'] else 0)` so that `BX LR` restores the correct mode. Every codegen path that writes `registers[15]` from a memory load — LDM {PC}^ (exception return with S bit), LDM {PC} (ARM mode, no S bit), Thumb POP {PC}, shifted-register MOV PC — must mask with `& 0xFFFFFFFE` to strip the T bit before writing PC. Without this, exception returns produce odd PC addresses, crashing with IndexError. The audit script `scripts/audit_pc_masking.py` verifies all codegen paths are masked.
+   **Per-instruction IRQ return check:** `_deliver_irq` uses a lazy return mechanism — CPSR, mode, and R0-R3/R12 are restored only at scanline boundaries. When an IRQ handler runs as dispatched code and does `BX LR`, the next dispatch iteration runs with IRQ mode + handler's garbage registers. The transpiled dispatch loop must check `_irq_return_pc` after every instruction (after `func(registers, cpsr)`, after `_interp_fallback` returns, and in the ROM fallback path). The check is a no-op when `_irq_return_pc is None` (outside IRQ handling), so overhead is zero outside IRQ handling. All three execution paths must have this check: (a) dispatch table path (ROM handlers), (b) non-ROM fallback path (IWRAM handlers), (c) ROM fallback path. This fix eliminated all 11 timeouts and fixed irq_delay (+9 PASS in the full L3 sweep).
+
+---
+
 ## 1. Memory Management
 
 ### 1.1 Memory Map Overview
@@ -188,7 +208,7 @@ The main loop synchronizes CPU execution with PPU timing using instruction count
    - Reset instruction counter
 3. Continue until VBlank IRQ or frame complete
 
-**instr_per_scanline calculation**: `(gba_hz / 60) // 228` — approximately 613 instructions per scanline. A previous `// 2` halving caused VBlank IRQ wake failures and 7-frame timing divergence in cascade7 (hash routine ran at F2 instead of F9). The halving has been removed.
+**instr_per_scanline calculation**: `(gba_hz / 60) // 228` — approximately 1227 instructions per scanline (16789800 / 60 // 228 = 1227). A previous `// 2` halving (yielding 613) caused VBlank IRQ wake failures and 7-frame timing divergence in cascade7 (hash routine ran at F2 instead of F9). The halving has been removed.
 
 **Key properties**:
 
@@ -218,14 +238,12 @@ HBlank and VBlank DMA transfers follow full-count burst-on-trigger semantics:
 
 ### 2.5 Known Limitation: DMA Transfer Duration Not Simulated
 
-The transpiler completes DMA transfers **instantly** — `_do_transfer()` writes all `count` units in a single batch with no cycle accounting. Real GBA DMA fires at HBlank of scanline N and runs for `count × 2` cycles, often spanning into scanline N+1's visible period.
+> **⚠️ SUPERSEDED**: This section describes a limitation that has been resolved. See [`docs/research/sub-scanline-dma.md`](sub-scanline-dma.md) for the correct DMA timing model:
+> - DMA is **full-burst** (all units transferred in one HBlank trigger), not progressive
+> - DMA is **one-shot / DstFixed** for mode2.gba, not cycle-accurate simulation required
+> - The transpiler's instant-burst model is correct for the verified use case
 
-**Affected ROMs**: `mode2.gba` — the ROM uses HBlank DMA (count=616, ~1232 cycles = 1 full scanline) to copy per-scanline tile data from IWRAM to VRAM. On real hardware, the PPU renders scanline N+1 **while** the DMA is running, seeing intermediate IWRAM values. This produces the golden's alternating red/black scanline pattern. The transpiler completes the DMA instantly, so the PPU always sees the final DMA value (black), producing an all-black screen.
-
-**Why this can't be fixed by reordering**: Swapping `hblank_fire()` and `_mode2_render_scanline()` in `step_scanline()` doesn't help — with instant DMA, the PPU sees either the pre-DMA value or the post-DMA value, never the intermediate values the golden captures.
-
-**Fix scope**: Requires cycle-accurate DMA simulation where `_do_transfer()` yields control back to the PPU mid-transfer, allowing the renderer to sample VRAM at intermediate states. This is a major architectural change to the scanline-based execution model.
-
+> **Root cause for affected ROMs**: See [`docs/reference/test-roms.md#mode2gba`](docs/reference/test-roms.md#mode2gba) for the current status and root cause.
 ---
 
 ## 3. Code Generation Pipeline

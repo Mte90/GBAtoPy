@@ -21,6 +21,7 @@ class MockInterrupts:
 class MockDMA:
     def hblank_fire(self, vcount): pass
     def vblank_fire(self): pass
+    def custom_fire(self): pass
 
 
 def make_ppu():

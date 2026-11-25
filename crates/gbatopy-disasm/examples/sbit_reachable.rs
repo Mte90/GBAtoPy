@@ -27,21 +27,24 @@ fn is_sbit_block(inst: &gbatopy_disasm::DecodedInstruction) -> Option<(u8, &Vec<
         return None;
     }
     for opnd in &inst.operands {
-        if let Operand::MemoryAddress { base, offset, .. } = opnd {
-            if let AddressingMode::Multi {
+        if let Operand::MemoryAddress {
+            base,
+            offset: AddressingMode::Multi {
                 registers, s_bit, ..
-            } = offset
-            {
-                if *s_bit {
-                    let is_load = op.starts_with("LDM");
-                    return Some((*base, registers, *s_bit, is_load));
-                }
+            },
+            ..
+        } = opnd
+        {
+            if *s_bit {
+                let is_load = op.starts_with("LDM");
+                return Some((*base, registers, *s_bit, is_load));
             }
         }
     }
     None
 }
 
+#[allow(clippy::type_complexity)]
 fn scan_rom(
     path: &Path,
 ) -> (

@@ -351,10 +351,8 @@ fn test_sp_initialized_to_0x03007f00() {
     // Read the header template file
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let header_path = format!("{}/assets/templates/header.py", manifest_dir);
-    let header_content = std::fs::read_to_string(&header_path).expect(&format!(
-        "Failed to read header template at {}",
-        header_path
-    ));
+    let header_content = std::fs::read_to_string(&header_path)
+        .unwrap_or_else(|_| panic!("Failed to read header template at {}", header_path));
 
     // Verify the header contains the correct SP initialization
     assert!(
@@ -370,10 +368,8 @@ fn test_sp_initialized_to_0x03007f00() {
 
     // Also verify the codegen module's inline header generation (mod.rs:224)
     let codegen_mod_path = format!("{}/src/codegen/mod.rs", manifest_dir);
-    let codegen_content = std::fs::read_to_string(&codegen_mod_path).expect(&format!(
-        "Failed to read codegen/mod.rs at {}",
-        codegen_mod_path
-    ));
+    let codegen_content = std::fs::read_to_string(&codegen_mod_path)
+        .unwrap_or_else(|_| panic!("Failed to read codegen/mod.rs at {}", codegen_mod_path));
 
     // Check that the _user_sys_bank dictionary has the correct SP value
     assert!(

@@ -5,10 +5,26 @@ use crate::analysis::{
     is_conditional_non_branch, reads_r15, writes_r15,
 };
 use crate::asset_extractor::ExtractedAssets;
+use gbatopy_disasm::arm::ArmDecoder;
+use gbatopy_disasm::thumb::ThumbDecoder;
 use gbatopy_disasm::{operand::Operand, ArmMode, CfgBuilder, DecodedInstruction};
 pub use instruction_codegen::generate_instruction_python;
 
 use std::fs;
+
+/// Per-instruction cycle weight for IWRAM code (F501 timing model).
+/// Branches cost 3 cycles (pipeline refill); all others 1 cycle.
+/// Based on docs/research/opcode-weights.md §7.
+fn cycle_weight(inst: &DecodedInstruction) -> u32 {
+    match inst.opcode.as_str() {
+        "B" | "BL" | "BX" | "BLX" => 3,
+        "BEQ" | "BNE" | "BCS" | "BCC" | "BMI" | "BPL" | "BVS" | "BVC" |
+        "BHI" | "BLS" | "BGE" | "BLT" | "BGT" | "BLE" => 3,
+        "BLEQ" | "BLNE" | "BLCS" | "BLCC" | "BLMI" | "BLPL" | "BLVS" | "BLVC" |
+        "BLHI" | "BLLS" | "BLGE" | "BLLT" | "BLGT" | "BLLE" => 3,
+        _ => 1,
+    }
+}
 
 /// Helper function to strip inline comments from Python code
 fn strip_inline_comment(line: &str) -> String {
@@ -50,6 +66,7 @@ pub fn generate_python_code(
     output_path: &str,
     minify: bool,
     minify_aggressive: bool,
+    enable_irq_latency: bool,
     max_output_lines: u64,
 ) -> Result<(), String> {
     eprintln!("Step 3: Python Code Generation (direct from disassembly)");
@@ -134,6 +151,8 @@ pub fn generate_python_code(
     code.push_str("memory = Memory()\n");
     code.push_str("ppu_instance = PPU(memory)\n");
     code.push_str("memory.attach_ppu(ppu_instance)\n");
+    code.push_str("hook_manager = HookManager()\n");
+    code.push_str("memory.attach_hook_manager(hook_manager)\n");
 
     if flags.audio {
         code.push_str("apu_instance = APU()\n");
@@ -423,8 +442,12 @@ pub fn generate_python_code(
     use std::fmt::Write as FmtWrite;
     use std::io::Write as IoWrite;
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(rom).expect("compress ROM data");
-    let rom_compressed = encoder.finish().expect("finalize ROM compression");
+    encoder
+        .write_all(rom)
+        .map_err(|e| format!("Failed to compress ROM data: {}", e))?;
+    let rom_compressed = encoder
+        .finish()
+        .map_err(|e| format!("Failed to finalize ROM compression: {}", e))?;
     let rom_b64 = base64::engine::general_purpose::STANDARD.encode(&rom_compressed);
     code.push_str("# ROM data (zlib-compressed, base64-encoded; decoded at runtime via stdlib)\n");
     code.push_str("import base64 as _b64\nimport zlib as _zlib\n");
@@ -444,7 +467,7 @@ pub fn generate_python_code(
         if i % 16 == 0 {
             code.push_str("\n    ");
         }
-        write!(code, "0x{:02X}", byte).unwrap();
+        write!(code, "0x{:02X}", byte).expect("write byte to code buffer");
     }
     code.push_str("\n])\n\n");
 
@@ -645,6 +668,11 @@ pub fn generate_python_code(
                                             "    registers[15] = 0x{:08X}\n",
                                             fallthrough_addr
                                         ));
+                                        // Same integer-return contract as every other block
+                                        // function (the main loop adds this to its cycle
+                                        // budget); _count * 5 matches the single-block
+                                        // memset path.
+                                        body.push_str("    return _count * 5\n");
 
                                         let func_code =
                                             format!("\ndef {}(registers, cpsr):\n", func_name)
@@ -696,6 +724,8 @@ pub fn generate_python_code(
         // Check for memset loop pattern within a single block (for completeness)
         let memset_optimized = detect_memset_loop_pattern(func_instructions);
 
+        let mut block_cycles: u32 = 0;
+
         if let Some((rb, rs, rc, fallthrough_addr)) = memset_optimized {
             // Emit optimized bulk loop instead of 3 individual instructions
             body.push_str("    # PEephole optimization: memset loop detected\n");
@@ -723,6 +753,7 @@ pub fn generate_python_code(
                 if inst.is_data {
                     continue;
                 }
+                block_cycles += cycle_weight(inst);
                 let py_stmt = generate_instruction_python(inst);
                 // Indent ALL lines, not just the first one
                 for line in py_stmt.lines() {
@@ -789,6 +820,18 @@ pub fn generate_python_code(
             // NOP block: skip generating function, will redirect func_map
             // NOP blocks are implicitly handled by chaining
         } else {
+            // SWI codegen exits early on halt with a bare `return`; block
+            // functions must always return their cycle count, so bind every
+            // bare early-exit to block_cycles at this single chokepoint.
+            body = body.replace(
+                "        return\n",
+                &format!("        return {}\n", block_cycles),
+            );
+            if memset_optimized.is_some() {
+                body.push_str("    return _count * 5\n");
+            } else {
+                body.push_str(&format!("    return {}\n", block_cycles));
+            }
             let func_code = format!("\ndef {}(registers, cpsr):\n", func_name) + &body;
             let lines_to_add = func_code.lines().count() as u64;
 
@@ -906,6 +949,36 @@ pub fn generate_python_code(
     }
     code.push_str("}\n\n");
 
+    // Code copied into IWRAM/EWRAM at boot: the runtime resolves such a PC back to its
+    // ROM source before the dispatch lookup, so generated code is used instead of the
+    // fallback interpreter. Keyed by destination address; value is (rom_source, length).
+    code.push_str("iwram_alias = {\n");
+    {
+        let mut aliases: Vec<(&u32, &(u32, usize))> = cfg.get_iwram_aliases().iter().collect();
+        aliases.sort_by_key(|(dst, _)| **dst);
+        for (dst, (src, size)) in aliases {
+            code.push_str(&format!("    0x{:08X}: (0x{:08X}, {}),\n", dst, src, size));
+        }
+    }
+    code.push_str("}\n\n");
+
+    // Redirectable subset: blocks with NO PC-relative instructions (ADR, LDR [PC,#], etc).
+    // Only these blocks are safe to redirect at runtime; blocks with PC-relative data
+    // access must use the fallback interpreter because the generated function computes
+    // addresses from the ROM base, not the IWRAM destination.
+    let arm_decoder = ArmDecoder::new();
+    let thumb_decoder = ThumbDecoder::new();
+    let redirectable = cfg.get_redirectable_iwram_aliases(rom, &arm_decoder, &thumb_decoder);
+    code.push_str("iwram_alias_redirect = {\n");
+    {
+        let mut aliases: Vec<(&u32, &(u32, usize))> = redirectable.iter().collect();
+        aliases.sort_by_key(|(dst, _)| **dst);
+        for (dst, (src, size)) in aliases {
+            code.push_str(&format!("    0x{:08X}: (0x{:08X}, {}),\n", dst, src, size));
+        }
+    }
+    code.push_str("}\n\n");
+
     // All Thumb functions with generated code are registered in the dispatch table.
     // PC-relative addressing is mode-aware (data_processing.rs:148 and load_store.rs:5
     // both use (addr+4)&!3 for Thumb, addr+8 for ARM). Unhandled instructions fall
@@ -933,7 +1006,7 @@ pub fn generate_python_code(
     code.push_str("}\n\n");
 
     // Add game loop (from generate_game_loop in pipeline.rs)
-    code.push_str(&generate_game_loop());
+    code.push_str(&generate_game_loop(enable_irq_latency));
 
     // Apply minification if requested
     if minify {
@@ -1048,9 +1121,32 @@ pub fn generate_python_code(
 // Helper function to generate game loop (copied from cmds/pipeline.rs)
 const DELIVER_IRQ_BODY: &str = include_str!("../../assets/templates/deliver_irq_body.py");
 
-fn generate_game_loop() -> String {
-    include_str!("../../assets/templates/game_loop.py")
-        .replace("__DELIVER_IRQ_BODY__", DELIVER_IRQ_BODY)
+fn generate_game_loop(enable_irq_latency: bool) -> String {
+    let game_loop = include_str!("../../assets/templates/game_loop.py").to_string();
+
+    // Conditionally inject IRQ latency delay into deliver_irq_body. mGBA models IRQ
+    // entry as a fixed 7-cycle delay (GBA_IRQ_DELAY, mgba/src/gba/gba.c:28); the
+    // hardware floor is 5 cycles (TRM 2.9.2). Our main loop counts instructions, so
+    // defer the take-point by that many dispatched steps. Spinning on a wall clock
+    // would make runs non-deterministic.
+    // The marker line already carries its own indentation, so the replacement's first
+    // line starts unindented while its continuation lines carry the full indent.
+    let irq_delay = if enable_irq_latency {
+        [
+            "global _irq_entry_countdown",
+            "        if _irq_entry_countdown > 0:",
+            "            _irq_entry_countdown -= 1",
+            "            return",
+            "        _irq_entry_countdown = 7",
+        ]
+        .join("\n")
+    } else {
+        String::new()
+    };
+    let irq_body = DELIVER_IRQ_BODY.replace("__IRQ_ENTRY_DELAY__", &irq_delay);
+
+    game_loop
+        .replace("__DELIVER_IRQ_BODY__", &irq_body)
         .to_string()
 }
 #[cfg(test)]

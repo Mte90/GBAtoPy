@@ -1262,29 +1262,29 @@ class ARM7TDMI:
         elif num == 0x18:  # Diff16bitUnFilter
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_diff_unfilter(self.registers[0], self.registers[1], is_16bit=True)
-        elif num == 0x19:  # SoundDriverInit
+        elif num == 0x19:  # SoundBias
+            if hasattr(self, 'bios') and self.bios is not None:
+                self.bios.swi_sound_bias(self.registers[0], self.registers[1])
+        elif num == 0x1A:  # SoundDriverInit
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_driver_init(self.registers[0])
-        elif num == 0x1A:  # SoundDriverMode
+        elif num == 0x1B:  # SoundDriverMode
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_driver_mode(self.registers[0])
-        elif num == 0x1B:  # SoundDriverMain
+        elif num == 0x1C:  # SoundDriverMain
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_driver_main()
-        elif num == 0x1C:  # SoundDriverVSync
+        elif num == 0x1D:  # SoundDriverVSync
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_driver_vsync()
-        elif num == 0x1D:  # SoundChannelClear
+        elif num == 0x1E:  # SoundChannelClear
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_channel_clear()
-        elif num == 0x1E:  # MidiKey2Freq
+        elif num == 0x1F:  # MidiKey2Freq
             if hasattr(self, 'bios') and self.bios is not None:
                 self.registers[0] = self.bios.swi_midi_key_to_freq(
                     self.registers[0], self.registers[1]
                 )
-        elif num == 0x1F:  # SoundVariableSet
-            if hasattr(self, 'bios') and self.bios is not None:
-                self.bios.swi_sound_variable_set(self.registers[0], self.registers[1])
         elif num == 0x28:  # SoundDriverVSyncOff
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_driver_vsync_off()
@@ -1698,15 +1698,15 @@ class ARM7TDMI:
             self.write_register(rd, val)
         elif op == 4:  # LDR Rd, [Rb, Ro]
             self.write_register(rd, self.memory.read_u32(addr))
-        elif op == 5:  # LDSH Rd, [Rb, Ro] (sign-extended halfword)
+        elif op == 5:  # LDRH Rd, [Rb, Ro] (zero-extended halfword)
+            self.write_register(rd, self.memory.read_u16(addr))
+        elif op == 6:  # LDRB Rd, [Rb, Ro]
+            self.write_register(rd, self.memory.read_u8(addr))
+        elif op == 7:  # LDSH Rd, [Rb, Ro] (sign-extended halfword)
             val = self.memory.read_u16(addr)
             if val & 0x8000:
                 val |= 0xFFFF0000
             self.write_register(rd, val)
-        elif op == 6:  # LDRB Rd, [Rb, Ro]
-            self.write_register(rd, self.memory.read_u8(addr))
-        elif op == 7:  # LDRH Rd, [Rb, Ro]
-            self.write_register(rd, self.memory.read_u16(addr))
 
         self.registers[15] += 2
         return 2

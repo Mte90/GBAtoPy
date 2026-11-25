@@ -14,9 +14,9 @@ Catalogue of codegen bugs fixed across sessions.
 ## 2. NOP Detection Too Aggressive (Pipeline)
 
 **Symptom:** Codegen marked several blocks as NOP, causing missing functions in the dispatch table (addresses 0xF8-0x104).
-**Root cause:** NOP heuristic in pipeline_cmd.rs was overly aggressive, skipping initialization code.
+**Root cause:** NOP heuristic was overly aggressive, skipping initialization code.
 **Fix:** Relaxed the NOP heuristic.
-**File:** crates/gbatopy-cli/src/pipeline_cmd.rs
+**File:** `crates/gbatopy-cli/src/codegen/instruction_codegen/regression_tests.rs:720` (`test_real_nop_is_nop` pins the behaviour); the heuristic itself moved out of `pipeline_cmd.rs`, which is now 215 lines.
 
 ## 3. PPU Default Mode Hard-coded (PPU)
 
@@ -64,7 +64,7 @@ Catalogue of codegen bugs fixed across sessions.
 **Symptom:** LDM ... {PC} returned to incorrect address because codegen appended fall-through registers[15]=... after load, overwriting proper return PC.
 **Root cause:** writes_r15() only checked branch opcodes, neglecting PC-writes via LDM, LDR, or data-processing instructions.
 **Fix:** Expanded writes_r15() to detect all instructions that modify R15.
-**File:** crates/gbatopy-cli/src/pipeline_cmd.rs
+**File:** `crates/gbatopy-cli/src/analysis.rs:61`
 
 ## 10. BL Did Not Set LR (Codegen)
 
@@ -106,7 +106,7 @@ Catalogue of codegen bugs fixed across sessions.
 **Symptom:** Every Thumb SWI routed to SoftReset handler (0x0), breaking CpuSet, CpuFastSet, VBlankIntrWait, Diff8bitUnFilter across every ROM.
 **Root cause:** `coprocessor.rs:62` extracts SWI number with `(*n >> 16) & 0xFF`. Both disassemblers already extract the SWI number (ARM: `word & 0xFFFFFF`, Thumb: `hw & 0xFF`). For SWI 0x16 (SoftReset): `(0x16 >> 16) & 0xFF = 0`.
 **Fix:** `*n & 0xFF` (one line). Committed at e1cf1da.
-**Files:** crates/gbatopy-disasm/src/coprocessor.rs
+**Files:** crates/gbatopy-cli/src/codegen/instruction_codegen/coprocessor.rs
 
 ## 16. Thumb PUSH/POP codegen gap (F287)
 
@@ -139,3 +139,21 @@ Catalogue of codegen bugs fixed across sessions.
 - **fantasy-knight**: VCOUNT polling stall at 0x080182C6 (64.3% execution time). Timing model limitation: 1 instr = 1 cycle makes VCOUNT advance 3x slower than real hardware. See F377 in WORKPLAN.md.
 - **proposal_proposal-demo**: Invalid golden (580B segfault artifact). Completely different execution profile: no VCOUNT poll loop, memory zero-fill at 54.8% + IWRAM calls at 17.3% are top time consumers. Needs golden regeneration. See F378 in WORKPLAN.md.
 **Files:** crates/gbatopy-disasm/src/cfg.rs (indirect call resolution), crates/gbatopy-cli/src/codegen/ (SWI CpuSet tracking).
+
+## 20. Vector-installed IWRAM handler is not a CFG entry (CFG Builder)
+
+**Symptom:** `dynamic-isometric.gba` never decodes its IRQ handler; the ROM stays FAIL with no route to the code that services interrupts.
+
+**Root cause:** the ROM self-relocates. ARM startup copies ROM `0x0802D380` → IWRAM `0x03000000` (556 bytes, ARM `svc #0x0B` CpuSet), then installs its handler by storing `0x03000198` into the vector `0x03007FFC` (`str r0,[r1]` with literals at ROM `0xFC`/`0x100`). The handler (ROM `0x0802D518`) is therefore **never a function entry anywhere in the ROM** — it is reachable only through the vector — so the CFG decodes the copied block but not the handler.
+
+**What does NOT work (measured, reverted):** seeding the IWRAM pass from the copied block's *start*. The alias table is built **after** the main BFS (`cfg.rs:499` vs `:1316`) and the IWRAM pass shares the main `visited` set (`cfg.rs:1460`), so an already-visited seed is skipped instantly — `IWRAM pass complete, 0 instructions visited`, output byte-identical.
+
+**Fix (commit 62c2daf):** scan ROM for vector literals (`0x03007FFC/FF8/FF4`), take the sibling literal in IWRAM range, resolve it through `iwram_alias_table` to a ROM address, and seed `iwram_entry_targets` with **that** address (it is unvisited, so the pass runs).
+
+**Verified:** `vector handler 0x03000198 -> ROM 0x0802D518 (Arm)`; `IWRAM pass complete, 266 instructions visited`; `def func_0802D518` emitted; functions 17434 → 17437. T0 PASS, T2 8/8.
+
+**Not verified as a fix:** pixels did not improve — dynamic-isometric and mode2 still fail. Reachability was a prerequisite, not the cause.
+
+**Files:** crates/gbatopy-disasm/src/cfg.rs
+
+**Related lesson (gates):** `scripts/verify/tiers.sh` contained two independent silent failures found on 2026-11-18 — `PROJECT_ROOT` one `..` short (pytest ran from the wrong directory) and `((pass_count++))` under `set -e` (an arithmetic command whose value is 0 has exit status 1, so T2 exited after the first of eight ROMs). A gate that silently does nothing is worse than no gate, because it is trusted.

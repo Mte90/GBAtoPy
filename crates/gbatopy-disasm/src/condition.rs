@@ -339,7 +339,7 @@ mod tests {
         let cond2 = cond1; // Copy
         assert_eq!(cond1, cond2);
 
-        let cond3 = cond1.clone(); // Clone
+        let cond3 = cond1; // Clone
         assert_eq!(cond1, cond3);
     }
 

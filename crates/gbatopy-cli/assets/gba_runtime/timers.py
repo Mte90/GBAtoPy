@@ -168,7 +168,4 @@ class Timers:
                     new_count = (new_count - 0x10000) + channel.reload
                     if (ctrl & 0x40) and interrupts:
                         interrupts.timer_irq(i)
-                    # Fire timer-triggered DMA if attached
-                    if self._dma:
-                        self._dma.timer_trigger_fire(i)
                 channel.count = new_count & 0xFFFF

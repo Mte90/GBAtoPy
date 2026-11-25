@@ -62,8 +62,8 @@ This is a **transpiler**, not an emulator with approximate behavior. The generat
 ## PPU Rendering Modes
 
 - Mode 0: 4BPP text tiles — VERIFIED (shades, hello, helloWorld, hello_world)
-- Mode 1: affine BG2 + text BG0/1 — implemented (not verified)
-- Mode 2: affine BG2/3 — INCONCLUSIVE (all-black screen, CFG builder misses affine register setup — F369 pending)
+- Mode 1: affine BG2 + text BG0/1 — implemented, 5 unit tests pass, no visual golden
+- Mode 2: affine BG2/3 — renders; 23.75% pixel diff vs golden = MARGINAL. (The earlier "all-black screen / INCONCLUSIVE" was the state before the HBlank-DMA split and render-ordering fixes; F369 is closed.)
 - Mode 3: 16-bit bitmap — VERIFIED (stripes, mode3, bgx)
 - Mode 4: 8BPP bitmap — VERIFIED (mode4)
 - Mode 5: 160x128 bitmap — implemented (not verified)

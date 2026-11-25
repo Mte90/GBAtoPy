@@ -3,16 +3,15 @@
 > **Role:** Strategy, sequencing, and remaining work.
 > For the current verification status, see [reference/test-roms.md](reference/test-roms.md).
 
-> **Last updated**: 2026-11-06  
-> **Current state**: L3 (Visual) verification on 91 ROMs: 88 PASS, 2 FAIL, 1 INCONCLUSIVE (mode2), 0 SKIP. Build: 0 errors, 0 warnings.
-> **Note**: Counts must match WORKPLAN.md Current Ground Truth header before any status claim.
+> **Last updated**: 2026-11-25  
+> **Note**: For current verification status and root causes, see [`docs/reference/test-roms.md`](reference/test-roms.md). Build: 0 errors, 0 warnings.
 > **Status**: IN ACTIVE DEVELOPMENT — Core transpiler works end-to-end; remaining work focuses on PPU edge cases, audio synthesis, and runtime hang diagnosis.
 
 ## 1. Project Overview
 
 GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files playable with pygame. NOT an emulator — the output is human-readable Python source code that can be read, modified, and extended.
 
-**Test suite:** 817 Python tests PASS · 443 Rust tests PASS · L3 Visual: 88/91 ROMs PASS.
+**Test suite:** 828 Python tests PASS (2 skipped) · 266 Rust tests PASS · L3 Visual: 74 PASS / 15 MARGINAL / 0 FAIL / 2 INCONCLUSIVE (run_20261125_094739.json).
 
 ---
 
@@ -20,10 +19,14 @@ GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files 
 
 ### ✅ Wave 1: Core Infrastructure - COMPLETE
 - Rust pipeline builds with zero warnings
-- Disassembler decodes ARM/Thumb instructions (~100% coverage)
+- Disassembler decodes all 42 ARM and 51 Thumb encodings (dispatch routing pinned by
+  `python3 -m pytest crates/gbatopy-cli/assets/gba_runtime/tests/test_dispatch_audit.py`,
+  11 tests). Per-ROM instruction usage is reported by
+  `python3 scripts/verify/coverage_tracker.py <transpiled.py>` — e.g. stripes uses 35/42
+  ARM and 30/51 Thumb.
 - Python generation produces syntactically valid output for all 91 ROMs
 - Memory map implemented (ROM, EWRAM, IWRAM, MMIO, VRAM, Palette, OAM) with mirrors
-- Basic block merging (52-80% code size reduction) — verified on all 91 ROMs
+- Basic block merging — the widely-quoted "52-80% code size reduction" is an un-reproduced estimate. Measure it per ROM with `target/release/gbatopy-cli pipeline --rom <rom> --output /tmp/<rom>.py` and compare the emitted function count against the raw disassembly (`scripts/verify/coverage_tracker.py` reports total instructions and functions).
 
 ### ✅ Wave 2: CPU Core - COMPLETE
 - ARM7TDMI core implemented (849 lines in arm7tdmi.py + 706 lines in cpu.py)
@@ -32,14 +35,15 @@ GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files 
 - Branch instructions (B, BL, BLX, BX, CBZ, CBNZ) with all 16 condition codes
 - Multiply instructions (MUL, MLA)
 - MRS/MSR, SWP/SWPB, LDM/STM (all variants: IA/IB/DA/DB + writeback)
-- Thumb mode codegen (~100% coverage)
+- Thumb mode codegen — 51 Thumb encodings, per-ROM usage reported by
+  `python3 scripts/verify/coverage_tracker.py <transpiled.py>`
 - CPSR flag tracking (N/Z/C/V) with all 16 condition codes
 - Global register propagation across function boundaries
 - **Recent fix (2026-07-27)**: Fallback interpreter refactored to pure CPU executor — no PPU stepping
 - **Recent fix (2026-07-27)**: HBlank/VBlank DMA uses full-count burst on first trigger via `_do_transfer()`
 
 ### ✅ Wave 3: BIOS Handlers - COMPLETE
-- 13 live BIOS SWI handlers in bios.py (F181 removed 40 dead handlers)
+- 21 live BIOS SWI handlers in `bios.py` — measured 2026-11-20 with `grep -c 'def swi_' crates/gbatopy-cli/assets/gba_runtime/bios.py` (F181 removed 40 dead handlers; this line said 13 and had drifted)
 - Core handlers: Halt, IntrWait, VBlankIntrWait, Div, Sqrt, DivArm
 - CPU operations: CPUSet, CPUFastSet, RegisterRamReset
 - Decompression: LZ77, Huffman, RLE (LZ77UnComp, HuffmanUnComp, RLUnComp)
@@ -49,16 +53,16 @@ GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files 
 
 ### ✅ Wave 4: PPU Rendering — PARTIAL
 - **Mode 0 (4BPP text)**: Verified on shades, hello, helloWorld, hello_world (all <30% diff vs mGBA)
-- **Mode 2 (affine)**: Verified on mode2.gba (20.0% diff)
+- **Mode 2 (affine)**: See [`test-roms.md#mode2gba`](reference/test-roms.md#mode2gba) for current status
 - **Mode 3 (16-bit bitmap)**: Verified on stripes, mode3, bgx (all 0.0% diff)
 - **Mode 4 (8BPP bitmap)**: Verified on mode4 (0.0% diff)
-- **Mode 1 (affine)**: Verified (F252 added 5 unit tests, all PASS)
+- **Mode 1 (affine)**: FUNCTIONAL but visually UNVERIFIED (no Mode 1 test ROM exists locally); F252 added 5 unit tests, all PASS.
 - **Mode 5**: Implemented, unit tested (test_ppu_rendering.py — test_mode5_renders_small_bitmap)
 - **Per-scanline affine parameter snapshots**: Implemented for Mode 3/4/5 (2026-07-27)
 - **Window layers (WIN0/WIN1/OBJWIN)**: IMPLEMENTED and verified (window_midframe passes)
 - **Blend effects**: IMPLEMENTED — alpha blend with 2nd target, brightness 1st-target only
-- **Mosaic effect**: IMPLEMENTED for Mode 0-5 (BG) and OBJ (F27 ✅ — Mode 2-5 BG mosaic added)
-- **Sprite rendering**: Implemented and verified (sprite-hmosaic PASS)
+- **Mosaic effect**: IMPLEMENTED for Mode 0-5 (BG) and OBJ (F27 ✅ — Mode 2-5 BG mosaic added); sprite-hmosaic MARGINAL 10.99%
+- **Sprite rendering**: Implemented; sprite-hmosaic MARGINAL 10.99% (not certified; halt/wake semantics F503-blocked)
 - **8BPP tile decoding**: Code exists, unit tested (test_ppu_rendering.py — test_8bpp_tile_rendering)
 
 ### ✅ Wave 5: Audio System — IMPLEMENTED
@@ -79,9 +83,9 @@ GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files 
 | Noise channel (CH4) | Implemented | Unverified against hardware spectrum |
 | FIFO A/B DMA | Implemented | helloAudio PASS (0% diff), song PASS (1.12% diff), rates PASS (3.65% diff) |
 | MIDI synthesis | REMOVED | Handlers 0x1B-0x24 removed as dead code in F181 |
-| Automated audio testing | DONE | F186 added spectral comparison harness (commit a03951d) |
+| Automated audio testing | DONE | F186 added spectral comparison harness (commit a03951d); F341 added test runner (commit 9c1c110) |
 
-**Gap:** Visual-only verification (screenshots) cannot validate audio accuracy. helloAudio/song/rates PASS based on visual output, not audio spectrum comparison. A dedicated audio verification harness comparing generated waveform samples against mGBA output is needed for true audio accuracy validation.
+**Note:** Audio spectral comparison harness exists (compare_audio.py --spectral, F186 commit a03951d; run_audio_tests.py, F341 commit 9c1c110). helloAudio/song/rates PASS based on visual output; audio spectrum validation pending.
 
 **Sound Output Accuracy:**
 - Square wave channels (CH1/CH2): Duty cycles, envelope, sweep implemented. Unverified against hardware.
@@ -122,9 +126,9 @@ GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files 
 ### ✅ Wave 10: Test Framework — PARTIAL
 - Rust-based automated testing with 91 ROMs configured
 - **Smoke tests**: 91/91 passing (100%)
-- **ScreenshotGolden tests**: WIRED — 69 f60 goldens in `test-reports/goldens/`, compared via `scripts/verify/regress_all.sh` (full regression) and `ScreenshotGoldenVerifier` (Rust). Golden path: `test-reports/goldens/{rom}_f60.png`.
-- **Manual golden matches**: 91/91 verified (<30% pixel diff via `compare_screenshots.py`)
-- **ScreenshotMgba tests**: 12 ROMs configured (bgpd, bgx, greenswap, hello, hello_world, helloWorld, mode3, mode4, shades, sprite-hmosaic, stripes, vram-mirror)
+- **ScreenshotGolden tests**: WIRED — 91 f60 goldens in `test-reports/goldens/` (glob-driven), compared via `scripts/verify/regress_all.sh` (full regression) and `ScreenshotGoldenVerifier` (Rust). Golden path: `test-reports/goldens/{rom}_f60.png`. 31 additional agb_* ROMs configured in test-roms-config.toml (allowlist-gated, pending devkitARM).
+- **Manual golden matches**: PASS means <=5% of pixels differ; 5-30% is MARGINAL, not certified. Run `python3 scripts/run_tests.py --level 3 --parallel 4 --strict` for the current counts — a hard-coded count here goes stale in one sweep.
+- **ScreenshotMgba tests**: 91 ROMs configured (all ROMs — V1 milestone complete, all Smoke ROMs promoted)
 - **Golden coverage gap**: 12 ROMs use ScreenshotMgba test type with matching golden files — 0 gap. 79 ROMs use other test types (PassFailScreen, EwramDump, Smoke) and have no ScreenshotMgba golden coverage.
 - Verifier types in config: Smoke, ScreenshotGolden, EWRAM, Assertion, Performance, Coverage
 - Smoke + ScreenshotGolden verifiers exercised
@@ -144,14 +148,15 @@ Failed: 0
 
 ### Visual Verification (ScreenshotGolden vs mGBA)
 ```
-Total: 91 ROMs (2026-11-06 verification)
-L3 PASS: 86
-L3 FAIL: 4 (fantasy-knight, proposal_proposal-demo, irq_delay, dynamic-isometric)
-L3 INCONCLUSIVE: 1 (mode2)
+Total: 91 ROMs (2026-11-25 verification)
+L3 PASS: 74
+L3 MARGINAL: 15
+L3 FAIL: 0
+L3 INCONCLUSIVE: 2
 SKIP: 0
 ```
 
-**Note:** All 91 ROMs verified at L3 (visual comparison). 88 PASS, 2 FAIL (architecture-blocked), 1 INCONCLUSIVE (mode2 — requires cycle-accurate DMA). Zero SKIP per zero-skip policy.
+**Note**: All 91 ROMs verified at L3 (visual comparison). Zero SKIP per zero-skip policy. PASS ≤5% pixel diff; MARGINAL 5–30%. For current counts and root causes, see [`test-roms.md`](reference/test-roms.md).
 
 ### Golden Screenshot Coverage Audit (2026-10-03, updated 2026-11-04)
 - **Total f60 golden files**: 91 in `test-reports/goldens/`
@@ -169,7 +174,7 @@ SKIP: 0
 - **1 instruction = 1 cycle**: Real ARM7TDMI averages ~3 CPI (cycles per instruction). The transpiler treats 1 instruction = 1 cycle, making instruction-count-based timing run ~3x faster than real hardware. Affects ROMs that drive timing via instruction counts (e.g., proposal_proposal-demo fade-in animation).
 - **Timer clocking formula `4 * instructions + 960` per scanline is 4.76x too fast** compared to PPU's 1:1 model (1227 instr/scanline = 1232 cycles).
 - **No IRQ entry latency**: GBA has 2-4 cycle IRQ entry latency. The transpiler delivers IRQs instantly with zero latency. Affects irq_delay.gba (45.73% diff).
-- **No sub-scanline DMA timing**: PPU advances one scanline per instruction budget, not per cycle. Affects mode2.gba (requires cycle-accurate DMA).
+- **No sub-scanline DMA timing**: PPU advances one scanline per instruction budget, not per cycle. See [`test-roms.md#mode2gba`](reference/test-roms.md#mode2gba) for affected ROMs.
 
 ### CFG Builder Limitations
 - **C++ vtable dispatch resolution**: FIXED (commit b2dbee8). CFG builder now scans ROM for runs of ≥8 consecutive 4-byte values matching Thumb function pointer pattern, validates as code, and adds as branch targets. Found 14 new targets in fantasy-knight, all 24 vtable functions discovered. Zero regressions across 91-ROM L3 sweep.
@@ -181,13 +186,12 @@ SKIP: 0
 - **helloAudio.gba**: RESOLVED — F45 fix (SWI halt + IRQ IF clear) → PASS (0% diff)
 - **rates.gba**: RESOLVED — F46 fix (MUL decode + CRT0) → PASS (3.65% diff)
 
-### Visual Verification Failures (2 ROMs, all architecture-blocked)
-- **dynamic-isometric.gba**: L3 FAIL — 7th state sync bug at call #9 (0x0800C790). Set aside.
-- **fantasy-knight.gba**: L3 FAIL (97.18% teal backdrop) — root cause: VCOUNT polling stall at 0x080182C6. Game polls VCOUNT in tight loop waiting for VBlank, consuming 64.3% of execution time. Timing model (1 instr = 1 cycle vs real ~3 CPI) makes VCOUNT advance 3x slower. Vtable dispatch is NOT the problem — all 24 vtable functions discovered (commit b2dbee8). Architecture-blocked on timing model.
+### Visual Verification Failures (0 ROMs)
+- Suite has 0 FAIL. fantasy-knight is MARGINAL 14.33% (5 PPU fixes in F518 brought it from 39.88%; remaining diff is F501 timing — rotation angle offset from flat timing model).
 
 ### Architecture-Limited ROMs (require major feature work)
-- **mode2.gba**: INCONCLUSIVE — requires cycle-accurate DMA with sub-scanline timing model. Current PPU advances one scanline per instruction budget, not per cycle.
-- **fantasy-knight.gba**: timing model limitation (VCOUNT polling stall, not vtable dispatch — vtable scan fixed in commit b2dbee8).
+- **mode2.gba**: See [`test-roms.md#mode2gba`](reference/test-roms.md#mode2gba) for current status and root cause.
+- **fantasy-knight.gba**: MARGINAL 14.33% (F518 fixed 5 PPU bugs; remaining diff is F501 timing — rotation angle offset from flat timing model).
 
 ### Recently Fixed (2026-09-01)
 - **blindjump_BlindJump**: PASS at 9.39% diff. Root causes: (F54) Thumb format-7 selector used bit 12 + bits 11-10 instead of bits 11-9, mis-decoding all register-offset load/store; (F12) DISPSTAT read path used stale Python attrs instead of the live MMIO buffer `io[4]/io[5]` that `step_scanline()` writes. Size tracked as F64.
@@ -198,12 +202,12 @@ SKIP: 0
 ### Implemented — Not Hardware-Verified
 - **PPU Mode 1 (affine)**: Verified (F252 added 5 unit tests, all PASS)
 - **PPU Mode 5**: Implemented, unit tested (test_ppu_rendering.py)
-- **Windows/Alpha Blending/Mosaic**: IMPLEMENTED (window_midframe verified; sprite-hmosaic verified at 27.02% diff)
-- **Sprite rendering**: Implemented and verified (sprite-hmosaic PASS, proposal_proposal-demo PASS)
+- **Windows/Alpha Blending/Mosaic**: IMPLEMENTED (window_midframe verified; sprite-hmosaic MARGINAL 10.99%)
+- **Sprite rendering**: Implemented; sprite-hmosaic MARGINAL 10.99%, proposal_proposal-demo MARGINAL 7.94% (phase-class band shift, F501)
 - **Audio synthesis**: Infrastructure exists, some verification (helloAudio PASS 0% diff, song PASS 1.12% diff, rates PASS 3.65% diff)
 - **RTC**: Implemented (rtc-demo.gba PASS)
-- **Per-instruction IRQ delivery**: IMPLEMENTED (irq_delay PASS)
-- **Automated ScreenshotGolden**: 69 f60 goldens in `test-reports/goldens/`, comparison wired into `regress_all.sh` and Rust `ScreenshotGoldenVerifier`
+- **Per-instruction IRQ delivery**: IMPLEMENTED (irq_delay MARGINAL 6.35%, F501 clock-class)
+- **Automated ScreenshotGolden**: 91 goldens in `test-reports/goldens/` (glob-driven); 31 additional agb_* config entries allowlist-gated pending devkitARM
 
 ---
 
@@ -256,7 +260,7 @@ python3 scripts/run_tests.py --level 3 --rom stripes
 | BIOS handlers | 13 live (F181 removed 40 dead) |
 | ARM instructions | ~160 unique opcodes |
 | Thumb instructions | ~60 unique opcodes |
-| Test pass rate | 88/91 L3 PASS (96.7%); 2 FAIL (architecture-blocked); 1 INCONCLUSIVE; 0 SKIP |
+| Test pass rate | see the latest `test-reports/run_*.json` — the suite now reports PASS (<=5% pixel diff) and MARGINAL (5-30%, not certified) separately. Do not quote a snapshot count as current. |
 | Build time | ~30s (release) |
 | Transpile time | ~1-5s per ROM |
 

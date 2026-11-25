@@ -378,7 +378,30 @@ class APU:
         self._audio_channel = None
 
     def read_register(self, addr: int) -> int:
-        """Handle MMIO reads from sound registers (write-only on hardware, return 0)."""
+        """Handle MMIO reads from sound registers.
+
+        GBATEK: Most sound registers are write-only and return 0 on read.
+        Exception: SOUNDCNT_X (0x04000084) bits 0-3 return channel active status.
+
+        Reference: mGBA apu.cpp::read - returns 0 for write-only regs,
+        channel bits for SOUNDCNT_X.
+        """
+        if addr == 0x04000084:
+            # SOUNDCNT_X: bits 0-3 are channel active status (read-only)
+            # bits 4-6 are reserved, bit 7 is master enable (writable)
+            val = 0
+            if self.ch1.enabled:
+                val |= 0x01
+            if self.ch2.enabled:
+                val |= 0x02
+            if self.ch3.enabled:
+                val |= 0x04
+            if self.ch4.enabled:
+                val |= 0x08
+            if self.master_enable:
+                val |= 0x80
+            return val
+        # All other sound registers are write-only, return 0
         return 0
 
     def write_register(self, addr: int, value: int):

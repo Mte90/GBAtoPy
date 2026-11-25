@@ -36,6 +36,10 @@
                 return
             _resume_pc = _irq_return_pc
             _irq_return_pc = None
+            # BIOS trampoline epilogue: pop the IRQ frame by restoring sp_irq BEFORE
+            # the mode switch banks it away. Push and pop are a coupled pair — without
+            # this the decremented SP leaks into banked_sp_lr on every IRQ.
+            registers[13] = (registers[13] + 0x18) & 0xFFFFFFFF
             _saved = cpsr.get('spsr_irq', 0)
             _saved_mode = _saved & 0x1F
             if _saved_mode != cpsr.get('mode', 0x1F):
@@ -74,6 +78,7 @@
         _handler = memory.read_u32(0x03007FFC)
         if not ((0x02000000 <= _handler < 0x04000000) or (0x08000000 <= _handler < 0x0A000000)):
             return
+        __IRQ_ENTRY_DELAY__
         _irq_return_pc = registers[15]
         _pending_irq_bits = _pending
         _cpsr_int = _cpsr_to_int(cpsr)
@@ -86,6 +91,20 @@
         _switch_mode(0x12)
         cpsr['i'] = 1
         registers[14] = ((registers[15] + 4) & 0xFFFFFFFF) | (1 if cpsr['t'] else 0)
+        # BIOS IRQ-entry trampoline: the GBA BIOS pushes {r0,r1,r2,r3,r12,lr} at
+        # sp_irq-0x18 before dispatching to the handler in [0x03007FFC] (BIOS 0x188,
+        # watch-verified in mGBA). ROM handlers that reload via `ldm sp` (irq_delay's
+        # capture-lib) read this frame; without it they read zeros. _switch_mode(0x12)
+        # has already loaded registers[13] from the banked sp_irq.
+        _frame_base = (registers[13] - 0x18) & 0xFFFFFFFF
+        memory.write_u32(_frame_base + 0, registers[0])
+        memory.write_u32(_frame_base + 4, registers[1])
+        memory.write_u32(_frame_base + 8, registers[2])
+        memory.write_u32(_frame_base + 12, registers[3])
+        memory.write_u32(_frame_base + 16, registers[12])
+        memory.write_u32(_frame_base + 20, registers[14])
+        registers[13] = _frame_base
         registers[15] = _handler & 0xFFFFFFFE
         cpsr['t'] = 1 if (_handler & 1) else 0
-        _interp_cpu.thumb_mode = bool(cpsr['t'])
+        if _interp_cpu is not None:
+            _interp_cpu.thumb_mode = bool(cpsr['t'])

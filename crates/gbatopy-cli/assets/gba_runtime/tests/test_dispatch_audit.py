@@ -8,8 +8,15 @@ are decoded or dispatched to the wrong handler.
 Run with: python3 -m pytest test_dispatch_audit.py -v
 """
 
+import os
+import sys
 import unittest
 from unittest.mock import patch, MagicMock
+
+# Make the runtime importable when this file is run directly (python3 -m pytest
+# <this file>), which is how AGENTS.md rule 20 documents it. Without this the tests
+# fail with ModuleNotFoundError: No module named 'arm7tdmi'.
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 
 class MockMemory:

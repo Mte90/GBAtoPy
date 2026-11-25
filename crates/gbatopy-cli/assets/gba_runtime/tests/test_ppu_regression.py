@@ -28,6 +28,7 @@ class MockInterrupts:
 class MockDMA:
     def hblank_fire(self, vcount): pass
     def vblank_fire(self): pass
+    def custom_fire(self): pass
 
 
 def make_ppu():
@@ -253,10 +254,83 @@ def test_mode4_undefined_palette_is_black():
     print("✓ test_mode4_undefined_palette_is_black passed")
 
 
+def test_mode1_affine_bg2_color0_transparency():
+    """Regression test for F514: Affine BG2 color 0 must be transparent in mode 1.
+    
+    mGBA treats color 0 from affine backgrounds as transparent/unwritten (see software-bg.c line 51:
+    `if (pixelData && IS_WRITABLE(current))`). When an affine BG2 has an empty tilemap (all zeros),
+    sampling tile 0 with color index 0 should NOT paint the backdrop color.
+    
+    This test verifies that:
+    1. Mode 1 with BG2 affine enabled and empty tilemap does not paint palette[0] teal
+    2. The framebuffer remains unwritten (FLAG_UNWRITTEN) where the affine BG samples color 0
+    """
+    ppu, memory = make_ppu()
+    
+    # Set DISPCNT to mode 1 + BG0+BG1+BG2 enabled (no force-blank, no windows)
+    # DISPCNT = 0x0107 (mode 1, BG0+BG1+BG2 on)
+    memory.write_u16(0x04000000, 0x0107)
+    
+    # Set BG0CNT = 0x0000 (4BPP, text mode - won't render in mode 1 anyway)
+    memory.write_u16(0x04000008, 0x0000)
+    
+    # Set BG1CNT = 0x0000 (4BPP, text mode)
+    memory.write_u16(0x0400000A, 0x0000)
+    
+    # Set BG2CNT = 0x168E (affine, 8BPP bit7=1, screen base bits 8-12 = 22 → 0x0600B800)
+    memory.write_u16(0x0400000C, 0x168E)
+    
+    # Set BG3CNT = 0x0000
+    memory.write_u16(0x0400000E, 0x0000)
+    
+    # Set BG2 affine parameters (identity transform, ref at 0,0)
+    memory.write_u16(0x04000020, 0x0100)  # BG2PA = 256 (1.0)
+    memory.write_u16(0x04000022, 0x0000)  # BG2PB = 0
+    memory.write_u16(0x04000024, 0x0000)  # BG2PC = 0
+    memory.write_u16(0x04000026, 0x0100)  # BG2PD = 256 (1.0)
+    memory.write_u32(0x04000028, 0x00000000)  # BG2X = 0
+    memory.write_u32(0x04000030, 0x00000000)  # BG2Y = 0
+    
+    # Write palette[0] = teal (14,27,24) in RGB5
+    # RGB5(14,27,24) = 14 + (27<<5) + (24<<10) = 14 + 864 + 24576 = 25454 = 0x63EE
+    memory.write_u16(0x05000000, 0x63EE)  # palette[0] = teal
+    
+    # Write a non-teal color to palette[1] for comparison
+    memory.write_u16(0x05000002, 0x001F)  # palette[1] = red (RGB5(31,0,0))
+    
+    # The tilemap at 0x0600B800 (screen base 22) should be all zeros (empty)
+    # We don't need to write anything - it's already zero-initialized
+    
+    # Step through a full frame
+    step_frame(ppu)
+    
+    # Check that the framebuffer does NOT contain teal (palette[0]) where the affine BG would sample
+    # In mode 1, BG2 affine with empty tilemap should NOT paint anything
+    # Check a sample of pixels in the upper-left quadrant where the affine BG would render
+    teal_color = (115, 222, 198)  # RGB5(14,27,24) converted to RGB8
+    
+    # Count teal pixels in the framebuffer
+    teal_count = 0
+    total_pixels = 240 * 160
+    for y in range(160):
+        for x in range(240):
+            if ppu.framebuffer[y][x] == teal_color:
+                teal_count += 1
+    
+    # With the fix, teal_count should be 0 (or very close to 0) because:
+    # - The affine BG2 tilemap is all zeros (empty)
+    # - Color 0 from affine BG should be transparent
+    # - No other BG is rendering in mode 1 at these coordinates
+    assert teal_count == 0, f"Expected 0 teal pixels from empty affine BG2, found {teal_count} out of {total_pixels} pixels"
+    
+    print("✓ test_mode1_affine_bg2_color0_transparency passed")
+
+
 if __name__ == "__main__":
     test_ppu_mode_derived_from_dispcnt()
     test_ppu_mode_changes_mid_frame()
     test_char_base_block_address_conversion()
     test_mode4_palette_black_fallback()
     test_mode4_undefined_palette_is_black()
-    print("\nAll 5 PPU regression tests passed!")
+    test_mode1_affine_bg2_color0_transparency()
+    print("\nAll 6 PPU regression tests passed!")

@@ -346,10 +346,12 @@ impl ArmDecoder {
             && ((word >> 20) & 0x3) == 0x0
             && bits_7_4 == 0x0
             && ((word >> 16) & 0xF) == 0xF
-            && ((word >> 12) & 0xF) == 0x0
         {
-            // MRS: cond 0001 0R 00 1111 0000 Rd 0000
-            // bits 21-20 = 00, bits 19-16 = 1111, bits 15-12 = 0000, bits 7-4 = 0000
+            // MRS: cond 0001 0R 00 1111 Rd 0000
+            // bits 21-20 = 00, bits 19-16 = 1111, bits 7-4 = 0000; Rd is unconstrained.
+            // The old `((word >> 12) & 0xF) == 0x0` arm forced Rd == 0, so every
+            // `mrs rN, cpsr` with N != 0 fell through to the data-processing decode
+            // as `TST pc, r0` (e.g. `mrs r8, cpsr` in irq_delay.gba at 0x08000624).
             let r_bit = (word >> 22) & 1;
             let rd = ((word >> 12) & 0xF) as u8;
             let sr = if r_bit != 0 { 1 } else { 0 };

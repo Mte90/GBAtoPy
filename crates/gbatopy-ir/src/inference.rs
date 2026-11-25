@@ -117,7 +117,9 @@ impl TypeInferencer {
             }
 
             // Check if all values are the same (constant)
-            let all_same = reg_vals.iter().all(|&v| v == reg_vals[0]);
+            let all_same = reg_vals
+                .iter()
+                .all(|&v| v == *reg_vals.first().expect("reg_vals is non-empty"));
 
             if all_same {
                 // Constant value - use it for inference
@@ -125,7 +127,7 @@ impl TypeInferencer {
                 self.reg_types[i] = self.infer_type_from_value(val);
             } else {
                 // Variable value - try to infer from range
-                let max = *reg_vals.iter().max().unwrap();
+                let max = *reg_vals.iter().max().expect("reg_vals is non-empty");
 
                 // If range fits in small type, use that
                 if max <= 0xFF {
@@ -355,10 +357,10 @@ mod tests {
     #[test]
     fn test_observations_constant_values() {
         let mut inferencer = TypeInferencer::new();
-        let mut obs = RegisterObservations::default();
-
-        // All R0 values are the same constant
-        obs.r0 = vec![42, 42, 42, 42];
+        let obs = RegisterObservations {
+            r0: vec![42, 42, 42, 42],
+            ..Default::default()
+        };
 
         inferencer.add_observations(&obs);
         assert_eq!(inferencer.reg_types[0], GbaType::U8);
@@ -367,10 +369,10 @@ mod tests {
     #[test]
     fn test_observations_variable_values() {
         let mut inferencer = TypeInferencer::new();
-        let mut obs = RegisterObservations::default();
-
-        // R0 has varying values, max is 0x1000
-        obs.r0 = vec![0, 100, 500, 0x1000];
+        let obs = RegisterObservations {
+            r0: vec![0, 100, 500, 0x1000],
+            ..Default::default()
+        };
 
         inferencer.add_observations(&obs);
         assert_eq!(inferencer.reg_types[0], GbaType::U16);
@@ -441,7 +443,7 @@ mod tests {
 
     #[test]
     fn test_infer_module_annotations() {
-        let mut inferencer = TypeInferencer::new();
+        let inferencer = TypeInferencer::new();
         let mut module = IrModule::new();
 
         // Add a function with return type

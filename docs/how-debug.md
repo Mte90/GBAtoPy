@@ -381,7 +381,7 @@ Before deep debugging, verify these common failure modes. They have caused the m
 **Root cause**: Thumb disassembler emits flat operand lists (`[Register, Immediate]` or `[Register, Register, ...]`) but the codegen handlers only match `Operand::MemoryAddress`.
 **Fix**: F270 converted formats 6-11 to emit `Operand::MemoryAddress`. F287 fixed Thumb PUSH/POP codegen. F288 fixed Thumb LDMIA/STMIA codegen. F289 fixed SWI extraction shift bug at `coprocessor.rs:62`.
 **Check**: Always run `gbatopy transpile <rom> 2>&1 | grep -c "unhandled"` to count stubs before debugging a ROM's behavior.
-**Files**: `crates/gbatopy-disasm/src/thumb/mod.rs`, `crates/gbatopy-cli/src/codegen/instruction_codegen/load_store.rs`, `crates/gbatopy-disasm/src/coprocessor.rs`
+**Files**: `crates/gbatopy-disasm/src/thumb/mod.rs`, `crates/gbatopy-cli/src/codegen/instruction_codegen/load_store.rs`, `crates/gbatopy-cli/src/codegen/instruction_codegen/coprocessor.rs`
 
 ### Class 5: Thumb bit-field masks wrong width ✅ FIXED
 
@@ -608,12 +608,55 @@ Fixers have been observed overwriting goldens with transpiled output to fake 0% 
 md5sum test-reports/goldens/<rom>.png /tmp/<rom>.py
 ```
 
-### Golden Size Validation
+### Golden Validation
 
-Goldens <200B are segfault artifacts from broken mGBA setup, NOT valid reference images. Before comparing, always check:
+Goldens are validated **structurally** — a golden must parse as a PNG of exactly 240×160. A byte-size threshold gives false positives on both directions (the mGBA segfault artifact is ~33 B, but `golden_redline_frame_60.png` is a genuine 199 B). Before comparing, always run:
 ```bash
-ls -la test-reports/goldens/<rom>.png  # Must be >200B
+scripts/check/goldens_ok.sh
 ```
+
+## Probe Discipline Checklist
+
+Before running probes, verify these five failure classes. Each represents a recurring probe-failure pattern from recent debugging sessions.
+
+### 1. Late binding
+
+Runtime probe hooks are **early-bound** — replacing a function attribute after `setup_hooks` ran does nothing. Setup hooks must install the probe **before** the loop starts.
+
+*Example*: F514 round 1 lost four probe attempts to post-hoc replacement; the probe never fired because the hook was installed after the main loop initialized.
+
+### 2. Single counter ownership
+
+A probe counter must be incremented at **exactly one site**. If the same counter is incremented in multiple code paths, values double-count.
+
+*Example*: mode2's `_probe_fc2` was incremented in both `render_frame` and `_mode2_frame_setup`, doubling every reported value.
+
+### 3. Read timing
+
+Registers change mid-frame; a probe reading at frame end sees different values than one reading per-scanline. State which point in the scanline/frame the probe reads, and prefer per-scanline snapshot values for anything latched per-scanline.
+
+*Example*: affine params read at frame-end differed from the per-scanline values the renderer actually used.
+
+### 4. Logging artifacts
+
+A probe guard (e.g., `if not _SPIN.get('exited')`) can make a loop look like it runs once when it runs every frame. Verify counter/guard logic before trusting the conclusion.
+
+*Example*: irq_delay's "exits once and spins forever" conclusion was an artifact of a logging guard that prevented repeated log entries.
+
+### 5. Probe before fix
+
+Before editing shared PPU/runtime code, one probe must assert the precondition register state the hypothesis depends on. Do not apply a fix to multiple sites before verifying the ROM actually triggers the condition.
+
+*Example*: the 4BPP/8BPP fix was applied to four sites before probing BG2CNT — the ROM had 0x168E (8BPP), so the fix was a no-op for it; the blend-guard fix was inert until a re-measurement caught the gating bit.
+
+### Use the existing tools first
+
+Before writing custom probes, use the built-in mechanisms:
+
+- **D3 `setup_hooks(globals())`** — probes install via setup hooks, not post-hoc file edits. This is the correct binding point for probe functions.
+- **`scripts/state_dump.py`** — standard stage probe for memory/register snapshots.
+- **Bounded trace flags** — `--pc-trace`, `--trace-n`, `gdb_trace.py --break-count/--peek`. Never run unbounded traces.
+- **Scratch discipline** — all scratch lives in `/tmp/gbatopy/<lane>/` with no file over ~50 MB. See AGENTS.md rules 39-42 for full resource constraints.
 
 ## Tips
 

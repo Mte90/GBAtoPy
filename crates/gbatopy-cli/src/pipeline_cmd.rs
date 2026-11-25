@@ -17,6 +17,8 @@ pub struct FeatureFlags {
     pub dma: bool,
     /// Enable numba JIT compilation - enabled by default
     pub numba: bool,
+    /// Enable IRQ entry latency modeling (7-cycle delay)
+    pub irq_latency: bool,
 }
 
 impl FeatureFlags {
@@ -28,7 +30,8 @@ impl FeatureFlags {
             irq: false,
             timers: false,
             dma: false,
-            numba: true, // numba enabled by default even in detection
+            numba: true,        // numba enabled by default even in detection
+            irq_latency: false, // disabled by default (opt-in only)
         };
 
         // MMIO address ranges for different hardware features
@@ -165,6 +168,7 @@ pub fn run_pipeline(
     feature_flags: Option<FeatureFlags>,
     minify: bool,
     minify_aggressive: bool,
+    enable_irq_latency: bool,
     max_output_lines: u64,
 ) -> Result<(), String> {
     let rom = fs::read(rom_path).map_err(|e| format!("Failed to read ROM: {}", e))?;
@@ -172,13 +176,17 @@ pub fn run_pipeline(
     eprintln!("Step 1: CFG-based Disassembly");
     let (instructions, cfg) = disassemble_rom(&rom, max_output_lines)?;
 
-    let flags = feature_flags.unwrap_or_else(|| {
+    let mut flags = feature_flags.unwrap_or_else(|| {
         eprintln!("  Auto-detecting features...");
         FeatureFlags::detect_from_instructions(&instructions)
     });
+    // Override irq_latency from CLI/env flag (opt-in only)
+    if enable_irq_latency {
+        flags.irq_latency = true;
+    }
     eprintln!(
-        "  Features: audio={}, irq={}, timers={}, dma={}",
-        flags.audio, flags.irq, flags.timers, flags.dma
+        "  Features: audio={}, irq={}, timers={}, dma={}, irq_latency={}",
+        flags.audio, flags.irq, flags.timers, flags.dma, flags.irq_latency
     );
 
     eprintln!("Step 2: Asset Extraction");
@@ -201,6 +209,7 @@ pub fn run_pipeline(
         output_path,
         minify,
         minify_aggressive,
+        enable_irq_latency,
         max_output_lines,
     )
 }

@@ -5,6 +5,16 @@
 > **ROMs analyzed:** 76 files (headers + source inspection)  
 > **Method:** Binary header analysis + assembly source code review
 
+> ⚠️ **The percentage columns below are estimates from that 2026-09-04 inspection, not
+> measurements.** No command in this file reproduces them, and the figures have not
+> been re-derived since. Two things *are* measured today:
+>
+> - dispatch routing: `python3 -m pytest crates/gbatopy-cli/assets/gba_runtime/tests/test_dispatch_audit.py` (11 tests)
+> - per-ROM instruction/feature usage: `python3 scripts/verify/coverage_tracker.py <transpiled.py>`
+>   (e.g. stripes uses 35/42 ARM encodings and 30/51 Thumb, 38/87 MMIO registers)
+>
+> Treat "100%" entries as targets to re-derive, not as verified coverage.
+
 ---
 
 ## 1. Downloaded ROMs Inventory
@@ -398,7 +408,6 @@ make all
 
 **Scripts updated:**
 - `scripts/setup/download_test_roms.sh` - Now includes nba-emu/hw-test and velipso/gba-sound-demo
-- `scripts/setup/validate_roms.sh` - Now validates hw-test and velipso ROMs
 
 **Verification workflow:**
 ```bash
@@ -417,10 +426,7 @@ make all
 cd test_roms/custom
 make test_bios_swi.gba
 
-# 5. Validate
-bash scripts/setup/validate_roms.sh
-
-# 6. Run tests
+# 5. Run tests
 pytest tests/test_runtime.py --roms=test_roms/
 ```
 
@@ -459,7 +465,6 @@ The `test_roms/custom/` directory exists but is **empty** — no custom ROMs hav
 
 **Scripts provided:**
 - `scripts/setup/download_test_roms.sh` - Downloads all external ROMs (jsmolka, FalseDiagonalTest, etc.)
-- `scripts/setup/validate_roms.sh` - Validates all ROMs are present and reports coverage
 
 **Coverage after custom ROMs:**
 
@@ -480,13 +485,10 @@ The `test_roms/custom/` directory exists but is **empty** — no custom ROMs hav
 # 1. Download external ROMs
 bash scripts/setup/download_test_roms.sh
 
-# 2. Validate all ROMs present (external + custom)
-bash scripts/setup/validate_roms.sh
-
-# 3. Run runtime validation tests
+# 2. Run runtime validation tests
 pytest tests/test_runtime.py
 
-# 4. Check coverage report
+# 3. Check coverage report
 pytest --cov=gba_runtime --cov-report=html
 ```
 

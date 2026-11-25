@@ -182,19 +182,19 @@ Golden MD5 must NOT equal transpiled MD5 before trusting a PASS result.
 ## Orchestrator Decision Flow
 
 > **Run this checklist at EVERY work boundary: task completion, subagent return, or todo state change.**
-> This is the operational form of AGENTS.md rules 41-44. Skipping it is a project rule violation.
+> This is the operational form of AGENTS.md Session Discipline. Skipping it is a project rule violation.
 
 **Before writing your next reply, in this exact order:**
 
-1. **Count pending todos.** If <3 pending → run work discovery loop (AGENTS.md §27) NOW. Do not write a reply until you have ≥3 pending OR have proven steps 1-9 of §27 yield zero new work.
+1. **Count pending todos.** If <3 pending → run work discovery loop (see AGENTS.md Session Discipline) NOW. Do not write a reply until you have ≥3 pending OR have proven steps yield zero new work.
 
-2. **Scan your draft reply for stall phrases.** Delete any of: `Continue?`, `anything else?`, `should I proceed?`, `let me know`, `next step?`. If the todo list is non-empty, replace the phrase with a dispatch of the next todo. (AGENTS.md rule 41)
+2. **Scan your draft reply for stall phrases.** Delete any of: `Continue?`, `anything else?`, `should I proceed?`, `let me know`, `next step?`. If the todo list is non-empty, replace the phrase with a dispatch of the next todo. (AGENTS.md Session Discipline #2)
 
-3. **Count ready-to-dispatch independent todos.** If ≥2 → dispatch ALL in one message (multiple `task` calls in a single response). Never serialize independent lanes. (AGENTS.md rule 42)
+3. **Count ready-to-dispatch independent todos.** If ≥2 → dispatch ALL in one message (multiple `task` calls in a single response). Never serialize independent lanes. (AGENTS.md Session Discipline #4)
 
-4. **Check running subagents.** If any subagent is still running AND you have other ready work → dispatch that work now, in parallel. Do not wait for the running subagent to finish before starting independent work. (AGENTS.md rule 44)
+4. **Check running subagents.** If any subagent is still running AND you have other ready work → dispatch it now, in parallel. Do not wait for the running subagent to finish before starting other independent work. (AGENTS.md Session Discipline #4)
 
-5. **Check if the just-completed task was a codegen fix.** If yes → dispatch full L3 sweep automatically. Build → canary → full sweep → commit is ONE autonomous cycle, no user checkpoint. (AGENTS.md rule 43, 4a)
+5. **Check if the just-completed task was a codegen fix.** If yes → dispatch full L3 sweep automatically. Build → canary → full sweep → commit is ONE autonomous cycle, no user checkpoint. (AGENTS.md rule 4a)
 
 6. **Update `todowrite`** with completed/in_progress/pending states before the reply leaves.
 

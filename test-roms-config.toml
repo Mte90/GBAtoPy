@@ -1,5 +1,7 @@
 # GBAtoPy Test Configuration
-# Test runner configuration for all 70 ROMs (120 - 6 removed gba-tests ROMs)
+# The active suite is the 91 ROMs listed in docs/reference/test-roms.md. This file keeps 122
+# entries because it also records ROMs that are historical or not currently downloaded;
+# `run_tests.py` only runs those whose .gba file is present.
 
 roms_dir = "test_roms/roms"
 output_dir = "test-reports/artifacts"
@@ -400,11 +402,17 @@ pass_status = "pass"
 
 [[tests]]
 name = "vram-mirror"
+# frame = 120, not the default 60. Our runtime completes this ROM's init roughly twice
+# as fast in frame-time as mGBA, because we model no VRAM waitstates for its
+# memory-bound crc32 passes. At frame 60 mGBA is still pre-init (the mode-3 white
+# golden) while we already show the console, so a frame-60 comparison measures timing,
+# not rendering. Frame 120 is the first mGBA frame showing the console, which is the
+# state we reach. Same class of documented override as proposal_proposal-demo's
+# frame = 80. The real gap is the missing waitstate model (F454); F467.
+frame = 120
 rom_path = "vram-mirror.gba"
 test_type = "ScreenshotMgba"
 pass_status = "pass"
-max_instrs = 10000000
-timeout = 300
 
 [[tests]]
 name = "window_midframe"
@@ -427,8 +435,9 @@ name = "128kb-boundary"
 rom_path = "128kb-boundary.gba"
 test_type = "ScreenshotMgba"
 pass_status = "pass"
-max_instrs = 10000000
-timeout = 300
+# max_instrs cap removed for consistency with vram-mirror (F462). Measured benign here:
+# 13.58% MARGINAL at both 10M and 25M, so the cap hid nothing — but a per-ROM
+# instruction cap is a hazard (it manufactured vram-mirror's PASS), so it goes.
 
 [[tests]]
 name = "gba-frame-test"
@@ -446,7 +455,9 @@ features = ["sprites", "mode0", "audio"]
 license = "MIT"
 pass_status = "pass"
 timeout = 180
-max_instrs = 20000000
+# max_instrs cap removed (F476): it was the only remaining *lowered* per-ROM instruction
+# cap, and the shape is a hazard -- a cap that ends a run early once manufactured
+# vram-mirror's PASS. Measured harmless here (0.0% diff), but it goes anyway.
 
 [[tests]]
 name = "cascade7"

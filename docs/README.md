@@ -1,13 +1,28 @@
 # GBAtoPy Documentation
 
 Documentation for the GBA ROM-to-Python transpiler.
+## Agent Routing (Which Doc to Read)
 
-## Companion Docs (Project Root)
+> **⚠️ Rule**: Docs marked **SUPERSEDED** or **STALE** are hypotheses — verify against code before acting.
 
-- **[RUNBOOK.md](../RUNBOOK.md)** — Build, test, verify, debug commands — copy-pasteable
-- **[AGENTS.md](../AGENTS.md)** — Project rules, workflows, and non-negotiable constraints
+| Question | Authoritative Doc |
+|----------|------------------|
+| Debug a failing ROM (hang, crash, visual artifact) | [`docs/how-debug.md`](how-debug.md) |
+| Verify a code change (test workflow, screenshots) | [`docs/reference/test-roms.md`](reference/test-roms.md) + [`RUNBOOK.md`](../RUNBOOK.md) |
+| Build the project (compile, run, test commands) | [`RUNBOOK.md`](../RUNBOOK.md) |
+| Inspect the runtime (PPU, DMA, memory, APU) | [`docs/runtime-architecture.md`](runtime-architecture.md) |
+| Check implementation status (what works, what doesn't) | [`docs/roadmap.md`](roadmap.md) |
+| Understand GBA hardware (CPU, PPU, memory map) | [`docs/hardware-reference.md`](hardware-reference.md) |
 
 ## Getting Started
+
+| File | Description |
+|------|-------------|
+| [quickstart.md](quickstart.md) | Build, run, and test the transpiler |
+| [architecture.md](architecture.md) | How the pipeline works |
+| [roadmap.md](roadmap.md) | Development roadmap and remaining work |
+
+## Companion Docs (Project Root)
 
 | File | Description |
 |------|-------------|

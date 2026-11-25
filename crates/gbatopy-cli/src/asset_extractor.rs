@@ -193,8 +193,8 @@ mod tests {
     fn test_is_valid_4bpp_tile_two_unique_nibbles() {
         // Only 0x0 and 0x1 = 2 unique nibbles (< 3 required)
         let mut data = vec![0u8; 32];
-        for i in 0..32 {
-            data[i] = if i % 2 == 0 { 0x00 } else { 0x11 };
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = if i % 2 == 0 { 0x00 } else { 0x11 };
         }
         assert!(!is_valid_4bpp_tile(&data));
     }
@@ -203,8 +203,8 @@ mod tests {
     fn test_is_valid_4bpp_tile_full_palette() {
         // All 16 nibbles present
         let mut data = vec![0u8; 32];
-        for i in 0..16 {
-            data[i * 2] = ((i << 4) | i) as u8; // Each byte has same nibble twice
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = ((i << 4) | i) as u8;
         }
         assert!(is_valid_4bpp_tile(&data));
     }
@@ -221,8 +221,8 @@ mod tests {
         let mut data = vec![0u8; 32];
         data[0] = 0x01;
         data[1] = 0x22;
-        for i in 2..32 {
-            data[i] = 0x00;
+        for (_i, byte) in data.iter_mut().enumerate().skip(2) {
+            *byte = 0x00;
         }
         assert!(is_valid_4bpp_tile(&data));
     }
@@ -344,6 +344,6 @@ mod tests {
         }
         let assets = extract_assets(&rom);
         // May or may not find tiles depending on validation
-        assert!(assets.tile_data.len() % 32 == 0);
+        assert!(assets.tile_data.len().is_multiple_of(32));
     }
 }

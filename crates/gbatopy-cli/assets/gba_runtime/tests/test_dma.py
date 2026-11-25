@@ -440,6 +440,64 @@ def test_channel_3_special():
     print("✓ test_channel_3_special passed")
 
 
+def test_special_arms_from_incoming_control():
+    """F512/F513: a fresh channel enabled in ONE CNT store with timing bits 11b
+    must arm `pending` — judgment uses the INCOMING control word, since
+    self.control still holds the previous word inside read_from_memory.
+    exact-timing.gba deadlocked pre-fix polling DMA3CNT & ENABLE."""
+    memory, dma = make_dma()
+    base = 0x040000D4
+    memory.write_u32(base + 0, 0x02000000)
+    memory.write_u32(base + 4, 0x03000000)
+    memory.write_u32(base + 8, (0b11 << 28) | (1 << 31))  # count=1, control: SPECIAL(bits 29:28)+ENABLE
+    ch = dma.get_channel(3)
+    assert ch.pending is False
+    ch.read_from_memory()
+    assert ch.pending is True, "single-store enable with timing=3 must arm pending"
+    assert ch.is_special() and ch.enabled
+    print("✓ test_special_arms_from_incoming_control passed")
+
+
+def test_special_not_armed_for_other_timings():
+    """Timing 00/01/10 must NOT arm the special-mode pending flag."""
+    memory, dma = make_dma()
+    for timing in (0, 1, 2):
+        base = 0x040000B0
+        memory.write_u32(base, 0x02000000)
+        memory.write_u32(base + 4, 0x03000000)
+        memory.write_u16(base + 8, 4)
+        memory.write_u16(base + 10, (1 << 15) | (timing << 12))
+        ch = dma.get_channel(0)
+        ch.read_from_memory()
+        assert ch.pending is False, f"timing={timing} must not arm special pending"
+    print("✓ test_special_not_armed_for_other_timings passed")
+
+
+def test_timer_overflow_does_not_fire_dma():
+    """F513: GBATEK has no timer-overflow firing for special DMA — the old
+    timer_trigger_fire burst armed channels on every overflow and corrupted
+    cascade7/celeste/fantasy-knight. A timer overflow must leave DMA alone."""
+    memory, dma = make_dma()
+    memory.write_u32(0x02000000, 0xCAFEBABE)
+    memory.write_u32(0x03007F00, 0)  # dst marker
+    base = 0x040000BC  # DMA1
+    memory.write_u32(base, 0x02000000)
+    memory.write_u32(base + 4, 0x03007F00)
+    memory.write_u32(base + 8, (0b11 << 28) | (1 << 31))  # SPECIAL+ENABLE, count=1
+    ch = dma.get_channel(1)
+    ch.read_from_memory()
+    assert ch.pending is True and ch.enabled
+
+    timers = __import__("timers").Timers()
+    timers.attach_dma(dma)
+    timers.set_control(0, 0x0080)  # enable timer0, 1x prescale
+    timers.set_timer(0, 0xFFFE)
+    timers.step(4)  # exceeds the count -> overflow
+    assert memory.read_u32(0x03007F00) == 0, "timer overflow must not fire special DMA"
+    assert ch.pending is True
+    print("✓ test_timer_overflow_does_not_fire_dma passed")
+
+
 # =============================================================================
 # 7. Register Read-Back Test
 # =============================================================================
@@ -507,8 +565,11 @@ if __name__ == "__main__":
     # 6. Edge Case Tests
     test_zero_count()
     test_channel_3_special()
+    test_special_arms_from_incoming_control()
+    test_special_not_armed_for_other_timings()
+    test_timer_overflow_does_not_fire_dma()
     
     # 7. Register Read-Back Test
     test_register_read_back()
     
-    print("\nAll 13 DMA tests passed!")
+    print("\nAll 16 DMA tests passed!")

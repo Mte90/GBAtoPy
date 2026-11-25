@@ -224,7 +224,11 @@ def test_swi_arctan2_zero():
 
 
 def test_swi_sound_driver_init():
-    """SWI 0x19 SoundDriverInit: stores work area pointer."""
+    """SWI 0x1A SoundDriverInit: stores work area pointer.
+
+    Renumbered from 0x19: mgba/include/mgba/internal/gba/bios.h puts SoundDriverInit at
+    0x1A (0x19 is SoundBias). The old test encoded the off-by-one dispatch.
+    """
     memory = Memory()
     cpu = arm7tdmi.ARM7TDMI(memory)
     
@@ -232,8 +236,8 @@ def test_swi_sound_driver_init():
     work_area = 0x03005000
     cpu.registers[0] = work_area
     
-    # Call SWI 0x19
-    cpu.swi_handler(0x19)
+    # Call SWI 0x1A
+    cpu.swi_handler(0x1A)
     
     # Verify work area was stored via BIOS
     assert hasattr(cpu.bios, '_sound_work_area'), "BIOS should have _sound_work_area attribute"
@@ -243,7 +247,7 @@ def test_swi_sound_driver_init():
 
 
 def test_swi_sound_driver_mode():
-    """SWI 0x1A SoundDriverMode: stores mode value."""
+    """SWI 0x1B SoundDriverMode: stores mode value (was tested at 0x1A)."""
     memory = Memory()
     cpu = arm7tdmi.ARM7TDMI(memory)
     
@@ -251,8 +255,8 @@ def test_swi_sound_driver_mode():
     mode = 0x0003  # Example mode flags
     cpu.registers[0] = mode
     
-    # Call SWI 0x1A
-    cpu.swi_handler(0x1A)
+    # Call SWI 0x1B
+    cpu.swi_handler(0x1B)
     
     # Verify mode was stored via BIOS
     assert hasattr(cpu.bios, '_sound_mode'), "BIOS should have _sound_mode attribute"
@@ -262,21 +266,7 @@ def test_swi_sound_driver_mode():
 
 
 def test_swi_sound_driver_main():
-    """SWI 0x1B SoundDriverMain: minimal processing, no crash."""
-    memory = Memory()
-    cpu = arm7tdmi.ARM7TDMI(memory)
-    
-    # Call SWI 0x1B - should not crash
-    cpu.swi_handler(0x1B)
-    
-    # Just verify it returns cleanly
-    assert True
-    
-    print("✓ test_swi_sound_driver_main passed")
-
-
-def test_swi_sound_driver_vsync():
-    """SWI 0x1C SoundDriverVSync: VBlank processing, no crash."""
+    """SWI 0x1C SoundDriverMain: minimal processing, no crash (was tested at 0x1B)."""
     memory = Memory()
     cpu = arm7tdmi.ARM7TDMI(memory)
     
@@ -286,11 +276,11 @@ def test_swi_sound_driver_vsync():
     # Just verify it returns cleanly
     assert True
     
-    print("✓ test_swi_sound_driver_vsync passed")
+    print("✓ test_swi_sound_driver_main passed")
 
 
-def test_swi_sound_channel_clear():
-    """SWI 0x1D SoundChannelClear: no-op, no crash."""
+def test_swi_sound_driver_vsync():
+    """SWI 0x1D SoundDriverVSync: VBlank processing, no crash (was tested at 0x1C)."""
     memory = Memory()
     cpu = arm7tdmi.ARM7TDMI(memory)
     
@@ -300,18 +290,32 @@ def test_swi_sound_channel_clear():
     # Just verify it returns cleanly
     assert True
     
+    print("✓ test_swi_sound_driver_vsync passed")
+
+
+def test_swi_sound_channel_clear():
+    """SWI 0x1E SoundChannelClear: no-op, no crash (was tested at 0x1D)."""
+    memory = Memory()
+    cpu = arm7tdmi.ARM7TDMI(memory)
+    
+    # Call SWI 0x1E - should not crash
+    cpu.swi_handler(0x1E)
+    
+    # Just verify it returns cleanly
+    assert True
+    
     print("✓ test_swi_sound_channel_clear passed")
 
 
 def test_swi_midi_key_to_freq():
-    """SWI 0x1E MidiKey2Freq: convert MIDI key to frequency."""
+    """SWI 0x1F MidiKey2Freq: convert MIDI key to frequency (was tested at 0x1E)."""
     memory = Memory()
     cpu = arm7tdmi.ARM7TDMI(memory)
     
     # Test case 1: MIDI key 69 = A4 = 440 Hz
     # In fixed-point (8.8 format): 69 * 256 = 17664
     cpu.registers[1] = 69 * 256  # 69.0 in fixed-point
-    cpu.swi_handler(0x1E)
+    cpu.swi_handler(0x1F)
     
     # Expected: 440 Hz * 256 = 112640 (fixed-point)
     expected_440 = int(440.0 * 256)
@@ -320,7 +324,7 @@ def test_swi_midi_key_to_freq():
     
     # Test case 2: MIDI key 81 = A5 = 880 Hz (one octave up)
     cpu.registers[1] = 81 * 256  # 81.0 in fixed-point
-    cpu.swi_handler(0x1E)
+    cpu.swi_handler(0x1F)
     
     # Expected: 880 Hz * 256 = 225280 (fixed-point)
     expected_880 = int(880.0 * 256)
@@ -329,7 +333,7 @@ def test_swi_midi_key_to_freq():
     
     # Test case 3: MIDI key 60 = C4 (middle C) ≈ 261.63 Hz
     cpu.registers[1] = 60 * 256  # 60.0 in fixed-point
-    cpu.swi_handler(0x1E)
+    cpu.swi_handler(0x1F)
     
     # Expected: 261.63 Hz * 256 ≈ 66977
     expected_c4 = int(261.63 * 256)
@@ -340,14 +344,14 @@ def test_swi_midi_key_to_freq():
 
 
 def test_swi_midi_key_to_freq_fractional():
-    """SWI 0x1E MidiKey2Freq: fractional key values."""
+    """SWI 0x1F MidiKey2Freq: fractional key values (was tested at 0x1E)."""
     memory = Memory()
     cpu = arm7tdmi.ARM7TDMI(memory)
     
     # Test with key 69.5 (half step between A4 and A#4)
     # 69.5 * 256 = 17792
     cpu.registers[1] = 17792
-    cpu.swi_handler(0x1E)
+    cpu.swi_handler(0x1F)
     
     # Expected: 440 * 2^(0.5/12) ≈ 466.16 Hz * 256 ≈ 119337
     expected = int(440.0 * (2.0 ** (0.5 / 12.0)) * 256)
@@ -471,14 +475,16 @@ def test_bios_midi_key_to_freq_fractional():
     print("✓ test_bios_midi_key_to_freq_fractional passed")
 
 
-def test_bios_sound_variable_set():
-    """BIOS.swi_sound_variable_set: no-op, no crash."""
+def test_no_sound_variable_set_handler():
+    """`SoundVariableSet` is not a GBA SWI, so no handler should exist for it.
+
+    mGBA's bios.h has no SOUND_VARIABLE_SET; SWI 0x1F is MIDI_KEY_2_FREQ. The handler
+    existed only because our dispatch was one number low, and was orphaned when 0x1F was
+    corrected.
+    """
     memory = Memory()
     bios = BIOS(memory)
-    
-    bios.swi_sound_variable_set(0x0001, 0x0080)  # Should not crash
-    assert True
-    print("✓ test_bios_sound_variable_set passed")
+    assert not hasattr(bios, "swi_sound_variable_set")
 
 
 def test_bios_sound_driver_vsync_off():
@@ -614,3 +620,82 @@ if __name__ == "__main__":
     test_all_swi_handlers_exist()
     
     print("\nAll 31 BIOS SWI tests passed!")
+
+# mGBA's BIOS table (mgba/include/mgba/internal/gba/bios.h) numbers the sound SWIs:
+#   0x19 SoundBias  0x1A SoundDriverInit  0x1B SoundDriverMode  0x1C SoundDriverMain
+#   0x1D SoundDriverVSync  0x1E SoundChannelClear  0x1F MidiKey2Freq
+# mGBA's HLE BIOS stubs 0x19-0x1E and implements only 0x1F (_MidiKey2Freq). Our dispatch
+# had every handler one SWI number low, so a ROM calling 0x1F got no frequency and one
+# calling 0x1E had R0 overwritten. This pins the mapping.
+SOUND_SWI_MAP = {
+    0x19: "SoundBias",
+    0x1A: "SoundDriverInit",
+    0x1B: "SoundDriverMode",
+    0x1C: "SoundDriverMain",
+    0x1D: "SoundDriverVSync",
+    0x1E: "SoundChannelClear",
+    0x1F: "MidiKey2Freq",
+}
+
+
+def _swi_names_in(path):
+    """Return {swi_number: comment_name} as written in a dispatcher."""
+    import re
+    out = {}
+    with open(path) as f:
+        for line in f:
+            m = re.search(r"num(?:ber)? == 0x([0-9A-Fa-f]{2})\s*:\s*#\s*(\w+)", line)
+            if m:
+                out[int(m.group(1), 16)] = m.group(2)
+            m = re.search(r"swi_num == 0x([0-9A-Fa-f]+)\s*:\s*#\s*(\w+)", line)
+            if m:
+                out[int(m.group(1), 16)] = m.group(2)
+    return out
+
+
+def test_sound_swi_numbers_match_mgba_table():
+    """Every dispatcher must use mGBA's sound SWI numbering, not one lower."""
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1]
+    for name in ("arm7tdmi.py", "cpu.py"):
+        got = _swi_names_in(root / name)
+        for num, expected in SOUND_SWI_MAP.items():
+            assert got.get(num) == expected, (
+                f"{name}: SWI 0x{num:02X} is {got.get(num)!r}, expected {expected!r}"
+            )
+
+
+def test_midi_key_to_freq_is_swi_1f():
+    """SWI 0x1F must compute a frequency (mGBA's only implemented sound SWI)."""
+    import sys
+    import pathlib
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from memory import Memory
+    from arm7tdmi import ARM7TDMI
+
+    cpu = ARM7TDMI(Memory())
+    cpu.registers[0] = 0
+    cpu.registers[1] = 69 << 8  # MIDI key 69 == A4 == 440 Hz
+    cpu.registers[15] = 0x08000000
+    cpu.swi_handler(0x1F)
+    assert cpu.registers[0] == 440 << 8, (
+        f"SWI 0x1F returned {cpu.registers[0]}, expected {440 << 8}"
+    )
+
+
+def test_channel_clear_does_not_write_r0():
+    """SWI 0x1E is SoundChannelClear: it must leave R0 alone."""
+    import sys
+    import pathlib
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from memory import Memory
+    from arm7tdmi import ARM7TDMI
+
+    cpu = ARM7TDMI(Memory())
+    cpu.registers[0] = 0xDEADBEEF
+    cpu.registers[1] = 69 << 8
+    cpu.registers[15] = 0x08000000
+    cpu.swi_handler(0x1E)
+    assert cpu.registers[0] == 0xDEADBEEF, (
+        f"SWI 0x1E overwrote R0 with {cpu.registers[0]:#x}"
+    )

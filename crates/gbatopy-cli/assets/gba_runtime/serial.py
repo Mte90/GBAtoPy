@@ -76,7 +76,15 @@ class Serial:
         self.receive_data = self.send_data
 
     def _complete_transfer(self):
-        """Complete a serial transfer and fire IRQ if enabled."""
+        """Complete a serial transfer and fire IRQ if enabled.
+
+        Loopback only: the received word is the word this console sent. That is the
+        deliberate behaviour for the single-console UART loopback test, but it is NOT
+        a model of multi-console play — in multiplayer (SIOCNT mode 2/3) the shift
+        register holds the *peer's* word, and there is no peer here. The four SIO ROMs
+        in the suite pass against goldens captured under the same loopback, so their
+        PASS does not demonstrate link transfer. See F444.
+        """
         if not self._transfer_pending:
             return
         

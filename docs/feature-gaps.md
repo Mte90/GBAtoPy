@@ -1,5 +1,7 @@
 # GBAtoPy Feature Gaps
 
+> **Note (2026-11-24):** Statuses re-anchored to run_20261124_040847.json (74 PASS / 15 MARGINAL / 0 FAIL / 2 INCONCLUSIVE).
+
 Audit of unimplemented or partially implemented GBA features in the runtime (`crates/gbatopy-cli/assets/gba_runtime/ppu.py`). Note: The `crates/gbatopy-cli/src/codegen/ppu/` directory was deleted per F98 and no longer exists.
 
 ---
@@ -10,9 +12,9 @@ Audit of unimplemented or partially implemented GBA features in the runtime (`cr
 |---------|-------|---------------|--------|----------|
 | Windows (WIN0/WIN1/OBJ) | ✅ Verified (window_midframe PASS) | `window_midframe` passes | S | High |
 | Alpha Blending (BLDCNT mode 1) | ✅ Working | None verified | M | Medium |
-| Mosaic (BG + OBJ) | Implemented (per-BG + OBJ) | `sprite-hmosaic` passes | M | High |
+| Mosaic (BG + OBJ) | Implemented (per-BG + OBJ) | `sprite-hmosaic` MARGINAL 10.99% | M | High |
 | Brightness (BLDCNT mode 2/3) | ✅ Working — first-target gating implemented | None verified | S | Medium |
-| Mode 1 rendering | ✅ Verified (F252) | None verified | S | Low |
+| Mode 1 rendering | FUNCTIONAL but visually UNVERIFIED (no Mode 1 test ROM exists locally) | None verified | S | Low |
 | Mode 5 rendering | ✅ Implemented correctly (affine scaling + backdrop) | None verified | M | Low |
 
 ---
@@ -55,7 +57,7 @@ Audit of unimplemented or partially implemented GBA features in the runtime (`cr
 
 ## 3. Mosaic (MOSAIC / BGxCNT bit 6)
 
-**State:** ✅ Implemented (per-BG + OBJ) — `sprite-hmosaic.gba` PASSES.
+**State:** ✅ Implemented (per-BG + OBJ) — `sprite-hmosaic.gba` MARGINAL 10.99% (not certified; halt/wake semantics F503-blocked).
 
 **Methods involved:**
 - `_apply_mosaic(x, y, is_obj)` — line 1448
@@ -64,7 +66,7 @@ Audit of unimplemented or partially implemented GBA features in the runtime (`cr
 
 **Registers:** 0x0400004C (MOSAIC), BGxCNT bit 6 per-BG enable.
 
-**Affected ROMs:** `sprite-hmosaic.gba` — PASS (27.02% diff). Tests OBJ horizontal mosaic which is implemented.
+**Affected ROMs:** `sprite-hmosaic.gba` — MARGINAL 10.99% (not certified). Tests OBJ horizontal mosaic which is implemented.
 
 ---
 
@@ -136,6 +138,6 @@ Audit of unimplemented or partially implemented GBA features in the runtime (`cr
 | P2 | Move blend call after sprite render (§2) | S | ✅ DONE |
 | P2 | Fix per-BG mosaic flag (§3) | S | ✅ DONE |
 | P2 | Fix vertical mosaic Y-snap (§3) | S | ✅ DONE |
-| P3 | Verify Mode 1 with golden screenshot (§6) | S | ✅ Verified (F252 added 5 unit tests, all PASS) |
+| P3 | Verify Mode 1 with golden screenshot (§6) | S | ✅ Unit tests PASS (F252); L3 visual pending (no Mode 1 test ROM) |
 | P3 | Remove `try/except: continue` in Mode 1 BG2 path (§6) | S | ✅ DONE (F191 fixed Mode 1 BG2 mosaic, commit f086ef6) |
 | P4 | Remove REG_BLDWIN and REG_MOSAIC_EXT dead code | S | ✅ DONE (F260, commit 7ca05ab) |

@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(instructions[0].width, 4);
 
         // Test data region marking
-        let mut stats = disassembler.mark_data_regions(&mut instructions.clone());
+        let stats = disassembler.mark_data_regions(&mut instructions.clone());
         // All-zero pattern may or may not be marked as data depending on the algorithm
         // Just verify it doesn't crash
         let _ = stats;
@@ -637,8 +637,8 @@ mod tests {
         let mut disassembler = Disassembler::new();
         let stats = disassembler.mark_data_regions(&mut instructions);
 
-        // Verify stats are updated
-        assert!(stats.unknown_regions_found >= 0);
+        // Smoke: the call must return without panicking.
+        let _ = stats;
 
         // Some instructions should be marked as data
         let data_count = instructions.iter().filter(|i| i.is_data).count();

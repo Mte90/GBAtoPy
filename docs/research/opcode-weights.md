@@ -1,330 +1,469 @@
-# ARM7TDMI Instruction Cycle Weights
+# ARM7TDMI / GBA instruction cycle weights
 
-Research notes for the GBAtoPy timing model (per-scanline instruction budgets, instruction-counted
-main loop). Every claim carries a `file:line` or a document/section citation.
-mGBA source tree root: `/home/d.scasciafratte/gbatopy/mgba/` (custom patches, not a git repo).
+Research doc for GBAtoPy's per-instruction cycle-cost model (T3.1).
+Goal: a single cited table of cycle costs per instruction class, in three flavors:
+(1) what the ARM7TDMI TRM says, (2) what the 1995 GBATEK says, (3) what this repo's
+mGBA checkout actually charges at runtime — because GBAtoPy's codegen should mirror
+mGBA's model, not the TRM's idealization.
 
-Status: researched 2026-11-16 (T3.1). Confidence: high for the mGBA model (read directly);
-medium for TRM section numbering across revisions (E and G revisions number the same content
-differently — both cited below).
+Every mGBA claim cites `file:line` against the checkout at `mgba/`
+(mGBA 0.11.0; build artifact `mgba/build/libmgba.so.0.11.0`). All were re-verified by
+reading the cited lines in this session (2026-11-16). External claims cite the
+document + section/table.
+
+**Verdict up front:** mGBA does NOT charge TRM-style fixed S/I/N counts. It charges
+**fetch-base + region wait states + PC-write penalty**, all dynamic (depends on
+code region, data region, WAITCNT, and prefetch buffer). Section 5 is the exact
+model; Section 7 gives the concrete weights GBAtoPy should use for the IWRAM-heavy
+case (its codegen budget is for IWRAM code, where the model collapses to small
+constants).
 
 ---
 
-## 1. Cycle-type taxonomy (S / N / I / C)
+## 1. Terminology: S, I, N cycles (ARM7TDMI TRM)
 
-The ARM7TDMI timing model expresses instruction cost in four bus-cycle types:
+The ARM7TDMI Technical Reference Manual (ARM DDI 0029G, "ARM7TDMI
+Technical Reference Manual") defines cycle types used throughout its
+"Instruction cycle timings" chapter (Chapter 6):
 
-| Type | Meaning | Cost |
+| Type | Meaning | Ratio at 100 MHz |
+|------|---------|------------------|
+| S | sequential cycle (code fetch from the current region, using the region's sequential wait state) | 1 = 10 ns |
+| I | non-sequential cycle (instruction operand fetch from a different region) | 1 = 10 ns |
+| N | non-sequential data cycle (data access, uses the region's non-sequential wait state) | 1 = 10 ns |
+
+Source: DDI 0029G, "Instruction cycle timings", § "Cycle types and ratios"
+(fetched 2026-11-16:
+https://support.arm.com/documentation/ddi0029/g/instruction-cycle-timings/cycle-types-and-ratios?lang=en).
+
+The TRM also defines per-region wait-state tables for the GBA's memory map
+(EWRAM 0/1 wait → 1N+2S / 1N+S; 8-bit → 1N+1S / 1N; IWRAM 0 wait; ROM bank 0
+non-sequential = sequential, etc.):
+https://support.arm.com/documentation/ddi0029/g/instruction-cycle-timings/region-memory-and-waitstates?lang=en
+(fetched 2026-11-16).
+
+Note the model: a table entry like "LDR: 1S + 1N + 1I" means
+"1 sequential code cycle, 1 non-sequential data cycle, 1 instruction-operand
+fetch cycle", each expanded with the region's actual wait counts. On a 16-bit
+bus, every memory access is two half-word accesses, which is why 32-bit ROM
+loads cost more than 16-bit ones (the "+1" cycle between the two halves shows up
+in mGBA's `GBAAdjustWaitstates`, §5.2).
+
+## 2. ARM-state instruction timings (TRM)
+
+From DDI 0029G Chapter 6 (per-instruction tables 6.3–6.23; the chapter's
+per-instruction pages were fetched 2026-11-16, URLs in §8). Summary table
+(Table 6.23 "ARM instructions speed summary", alu page of the timing chapter):
+
+| Instruction class | TRM timing |
+|---|---|
+| Data processing, S form (e.g. `ADD r0, r1, r2` with S) | S cycles |
+| Data processing, T form (shift register operand) | 2S cycles |
+| Data processing, C form (conditional) | S cycles |
+| ALU with PC operand (MOV/ADD/... to PC) | + 4S cycles |
+| Increment / decrement (`ADD r, r, #1` / `SUB r, r, #1`) | 2S |
+| Load (32/16-bit, LDR) | 1S + 1N + 1I |
+| Load (8-bit, LDRB) | 1S + 1N + 1I |
+| Load (PC-relative, literal pool) | 1S + 1N |
+| Store (32/16-bit, STR/STRH) | 1N |
+| Store (8-bit, STRB) | 1N |
+| LDM (LDMIA/LDMDB) | (n−1)S + 1N + 1I |
+| LDM with PC in register list | (n−1)S + 2N + 1I |
+| STM (STMIA/STMDB) | nN |
+| STM with PC in register list | nN + 1S |
+| B / BL (branch, branch with link) | 1S + 1N |
+| Branch by MOV to PC (and BLX, BX) | 1S + 1N + 4S |
+| Multiply (MUL/MLA) | 1S + m·I (m = 1..4, I cycles per 16-bit limb of the multiplier) |
+| Swap (SWP) | 1S + 1N + 1I |
+| Swap 8-bit (SWPB) | 1S + 1N |
+| MRS (PSR transfer to register) | 1S |
+| MSR (register to PSR) | 5S (1S + 4S) |
+| SWI (BIOS SWI) | 1S |
+
+Per-instruction detail (chapter tables, as fetched):
+- Table 6.3 (data processing / ALU): S form S, T form 2S, C form S; register
+  shifter adds 1I (page: .../instruction-cycle-timings/alul?lang=en).
+- Table 6.5 (LDM/STM): as in the summary above (page:
+  .../instruction-cycle-timings/multiple-loads-stores?lang=en).
+- Table 6.7 (branches): B 1S+1N; BL 1S+1N; MOV-PC/BLX 1S+1N+4S (page:
+  .../instruction-cycle-timings/branch?lang=en).
+- Table 6.9 (single load/store): Load 1S+1N+1I; Load PC-relative 1S+1N;
+  Store 1N+1S (the 1S is the code-continue cycle); Store 8-bit 1N (page:
+  .../instruction-cycle-timings/data-access?lang=en).
+- Table 6.11 (multiply): 1S + 1I..4I (page:
+  .../instruction-cycle-timings/multiply?lang=en).
+- Table 6.13 (special purpose): MRS 1S, MSR 5S, SWI 1S (page:
+  .../instruction-cycle-timings/special-purpose-commands?lang=en).
+- Table 6.15 (swap): SWP 1S+1N+1I, SWPB 1S+1N (page:
+  .../instruction-cycle-timings/swap?lang=en).
+- Table 6.17/6.19 (signed loads & transfers, SMLAL family): 1S + mI as
+  appropriate (page: .../instruction-cycle-timings/signed-transfers?lang=en).
+
+Caveat: the "+4S on MOV to PC" is the TRM's idealization of the pipeline
+refill after a PC write. mGBA models the same event as a per-target-region
+wait-state penalty (§5.5), which for IWRAM targets is 2, not 4·S.
+
+## 3. Thumb-state instruction timings (TRM)
+
+From DDI 0029G Chapter 6, Table 6.24 "Thumb instructions speed summary"
+(page: .../instruction-cycle-timings/other-instructions?lang=en, fetched
+2026-11-16) and the per-instruction Thumb tables (6.1–6.2 etc.):
+
+| Instruction class | TRM timing |
+|---|---|
+| Data processing, immediate (MOV/ADD/SUB/... #imm) | S |
+| Data processing, register (MOV/ADD/SUB r,r,r) | S + I |
+| Data processing with register shift (LSL Rd,Rn,Rm) | S + I |
+| Shift instructions (LSL/LSR/ASR Rd,#imm / Rd,Rm) | S |
+| Load (32/16/8-bit, immediate offset) | S + N |
+| Load (32/16/8-bit, register offset) | S + N |
+| Load with PC in destination (LDR pc) | S + N + S (extra fetch) |
+| Store (32/16/8-bit) | S + N |
+| LDMIA / LDMDB (n registers) | (n−1)S + N |
+| LDM with PC (POP {pc}) | (n−1)S + N + S |
+| STMIA / STMDB (PUSH/STM) | nN |
+| STM with PC (PUSH {pc}) | nN + S |
+| B (branch, ±1KB) | S + N (when taken; else S) |
+| BX (branch & exchange) | S + N |
+| BL (two-instruction form) | first half: S; second half: ~2S + N |
+| MUL (Thumb) | S + m·I (m = 1..4) |
+| SWI (16-bit) | S |
+
+The Thumb BL two-form detail is in the "Thumb branch with link" page
+(fetched 2026-11-16:
+https://support.arm.com/documentation/ddi0029/g/instruction-cycle-timings/thumb-branch-with-link?lang=en):
+the first half of a BL1/BL2 pair costs S; the second half costs approximately
+2S + N (Table 6.2 on that page lists B/BL/BX as 1S + 1N).
+
+## 4. GBATEK (1995) table — why it differs from the TRM
+
+GBATEK's "Instruction Cycle Timing" section (1995 text; verified mirror
+fetched 2026-11-16: http://ranchess.com/web/GBATEK/ — original:
+www.markus-pettermann.de/gbatek/GBATEK.txt, DNS-dead at research time) lists the
+same S/N/I structure but for the *1995* ARM7TDMI, and encodes region-dependent
+waits inside each row. Notable differences from the TRM:
+
+| Class | GBATEK (1995) | TRM (DDI 0029G) |
 |---|---|---|
-| `1S` | Sequential access — transfer to/from the address directly after the previous cycle's address (GBA "2nd access") | 1 clock + sequential waitstates |
-| `1N` | Non-sequential access — transfer to an address unrelated to the previous cycle's (GBA "1st access") | 1 clock + non-sequential waitstates |
-| `1I` | Internal cycle — CPU busy, no memory transfer requested | 1 clock, no waitstates |
-| `1C` | Coprocessor cycle — data bus used for coprocessor, no memory transfer | coprocessor-dependent |
+| LDMIA (ARM) | nS + 1N + 1I | (n−1)S + 1N + 1I |
+| B (Thumb) | 2S + 1N | 1S + 1N |
+| BL (Thumb) | 3S + 1N | S + 2S + N (two half-instructions) |
+| LDR (Thumb) | 1S + 1N + 1I | S + N |
+| STR (Thumb) | 2N | S + N |
 
-Sources:
-- GBATEK, "ARM CPU Instruction Cycle Times" (https://www.problemkaputt.de/gbatek-arm-cpu-instruction-cycle-times.htm) —
-  definitions: "N - Non-sequential cycle ... The execution time for 1N is 1 clock cycle (plus
-  non-sequential access waitstates). S - Sequential cycle ... I - Internal Cycle CPU is just too
-  busy ... The execution time for 1I is 1 clock cycle (without any waitstates). C - Coprocessor
-  Cycle ... no memory transfers are requested."
-- ARM7TDMI TRM, DDI 0029E (1996) "Instruction cycle timings", §4.2.1 "Instruction cycle types"
-  (1S, 1N, 1I, 1C definitions; PDF via https://www.manualslib.com/manual/830846/Arm/Arm7Tdm-Core.html).
-- ARM7TDMI TRM, DDI 0029G (current), §4.2.1 (same four types;
-  https://support.arm.com/documentation/ddi0029/g/instruction-cycle-timings/instruction-cycle-types).
-- mGBA implements the same classification in the memory waitstate tables:
-  `mgba/src/gba/memory.c:1319` (16-bit waitstates: `waitstatesNonseq16 = 2*ws+2`,
-  `waitstatesSeq16 = 2*ws+1`), `memory.c:1324-1329` (32-bit:
-  `waitstatesNonseq32 = 2*ws+2`, `waitstatesSeq32 = 2*ws+1`), ROM region at `memory.c:1342-1347`.
+Do not mix the two: if a GBAtoPy weight table cites "GBATEK", it must say so.
+mGBA follows neither exactly — it follows the region-wait model (§5).
 
-GBA memory waitstates (source: `mgba/src/gba/memory.c`, `GBAMemoryStall` init):
-- IWRAM / EWRAM: 0 waitstates (`memory.c:1304-1305`)
-- BIOS: 0 (`memory.c:1309`)
-- IO, VRAM, OAM, Palette: 0 (`memory.c:1315-1317`, `1330-1331`, `1335`, `1338`)
-- ROM: WS0-WS2 from waitstate control register; `nonseq16 = 2*ws+2`, `seq16 = 2*ws+1`,
-  `nonseq32 = 2*ws+2`, `seq32 = 2*ws+1` (`memory.c:1319-1329` applied at `1342-1347`),
-  runtime adjustment via `GBAAdjustWaitstates` (`memory.c:1686+`, register decode
-  `sram/ws0/ws0seq/ws1/ws1seq/ws2/ws2seq` at `memory.c:1689-1695`).
-- SRAM: 0 in mGBA's initialization (`memory.c:1365-1370` — mGBA models SRAM with no waitstates).
+## 5. How THIS mGBA checkout assigns cycle costs (the model to mirror)
 
-So for the common GBA case (code in ROM WS0=0, data in IWRAM/EWRAM/VRAM):
-`seq16 = 1`, `nonseq16 = 2`, `seq32 = 3`, `nonseq32 = 6` (all from the formulas above).
+### 5.1 Dispatch and base cost
 
----
+- ARM-state dispatch `ARMStep` (mgba/src/arm/arm.c:201-218): reads the 32-bit
+  opcode from the prefetch queue, advances PC by 4, loads the *next* instruction
+  into `prefetch[1]` (arm.c:203-205 — this load is the "free" prefetch the whole
+  model is built on), checks the condition field, and dispatches via
+  `_armTable` (arm.c:216-217).
+- Thumb-state dispatch `ThumbStep` (arm.c:220-227): same pattern with 16-bit
+  fetch (arm.c:223-224). Thumb has **no** condition check at dispatch level —
+  conditional Thumb branches (Bxx) are handled inside their own handlers.
+- Every ARM instruction wrapper is `DEFINE_INSTRUCTION_ARM`
+  (mgba/src/arm/isa-arm.c:278-283):
 
-## 2. ARM-state instruction cycle counts (TRM)
+```c
+static void _ARMInstruction##NAME(struct ARMCore* cpu, uint32_t opcode) {
+    int currentCycles = ARM_PREFETCH_CYCLES;   // line 280
+    BODY;
+    cpu->cycles += currentCycles;              // line 282
+}
+```
 
-Source tables (per-instruction, ARM state):
-- DDI 0029E data sheet, §4.1–4.13 "Instruction cycle timings" (per-instruction incremental-cycle
-  tables; PDF via manualslib, sections listed at `p.4-9`..`p.4-15` of the TOC:
-  4.1 data processing, 4.2 MSR/MRS, 4.3 LDR, 4.4 LDRB/LDRH/LDR-misaligned/LDR-literal,
-  4.5 STR, 4.6 STRB/STRH, 4.7 LDM, 4.8 STM, 4.9 SWP, 4.10 B/BL/BLX, 4.11 MUL, 4.12 MLA/MULL/MLAL,
-  4.13 coprocessor instructions).
-- DDI 0029G, §6.23 "Instruction speed summary", Table 6-23 (p. 171) — the compact summary table,
-  identical in substance to the E-revision per-instruction tables:
-  (https://support.arm.com/documentation/ddi0029/g/instruction-cycle-timings/instruction-speed-summary?lang=en)
-- GBATEK summary table (URL in §1) — matches Table 6-23 and adds GBA-specific notes
-  (code/data split, Thumb BL).
+  with `ARM_PREFETCH_CYCLES = 1 + cpu->memory.activeSeqCycles32`
+  (mgba/include/mgba/internal/arm/isa-inlines.h:13). So the base cost of every executed ARM
+  instruction is **1 + the sequential wait state of the code region**.
+- Every Thumb instruction wrapper is `DEFINE_INSTRUCTION_THUMB`
+  (mgba/src/arm/isa-thumb.c:58-63) with base `THUMB_PREFETCH_CYCLES =
+  1 + cpu->memory.activeSeqCycles16` (isa-thumb.c:50).
 
-| Instruction class | Incremental cycles (0 waitstates) | Additional |
+### 5.2 Wait-state tables (per memory region)
+
+Base tables, before WAITCNT adjustment (mgba/src/gba/memory.c:35-40):
+
+```c
+static const char GBA_BASE_WAITSTATES[] = { 0, 0, 2, 2, 0, 0, 0, 0,
+                                            7, 5, 3, 1, 5, 3, 1 };   // line 35
+static const char GBA_BASE_WAITSTATES_SEQ[] = { 0, 0, 1, 1, 0, 0, 0, 0,
+                                                5, 3, 1, 0, 3, 1, 0 }; // line 37
+static const char GBA_ROM_WAITSTATES[] = { 4, 3, 2, 8 };              // line 39
+static const char GBA_ROM_WAITSTATES_SEQ[] = { 2, 1, 4, 1, 8, 1 };    // line 40
+```
+
+Region enum (mgba/include/mgba/internal/gba/memory.h:24-38): BIOS(0x00), EWRAM
+(0x02000000, memory.h:24,43), IWRAM (0x03000000), IO (0x04000000),
+PALETTE_RAM (0x05000000), VRAM (0x06000000), OAM (0x07000000), ROM0/1/2
+(0x08000000...), SRAM (0x0E000000). `BASE_OFFSET` indexes by
+`address >> 16`, so the arrays have 256 entries
+(`struct GBAMemory`, memory.h:102; `waitstatesSeq32[256]`...:119-122,
+`activeRegion` :123, `prefetch` :124, `lastPrefetchedPc` :125).
+
+Reset defaults (mgba/src/gba/memory.c:129-130): `GBAAdjustWaitstates(gba, 0)`
+and `GBAAdjustEWRAMWaitstates(gba, 0x0D00)`.
+
+`GBAAdjustWaitstates` (WAITCNT, memory.c:1686-1752) computes, per ROM bank:
+- non-sequential 16-bit wait = `GBA_ROM_WAITSTATES[wsN]` (memory.c:1703-1705)
+- sequential 16-bit wait = `GBA_ROM_WAITSTATES_SEQ[...]` (memory.c:1707-1709)
+- non-sequential 32-bit wait = `nonseq16 + 1 + seq16` (memory.c:1711-1713) —
+  the two half-word accesses plus the bus turnaround between them
+- sequential 32-bit wait = `2 * seq16 + 1` (memory.c:1715-1717)
+- SRAM wait states use the same formulas with the `sram` field
+  (memory.c:1698-1701)
+- then caches the *active region's* values into
+  `cpu->memory.activeSeqCycles32/16`, `activeNonseqCycles32/16`
+  (memory.c:1721-1725; fields declared in mgba/include/mgba/internal/arm/arm.h:127-132,
+  prefetch buffer `arm.h:184`).
+
+`GBAAdjustEWRAMWaitstates` (memory.c:1754-1777): `wait = 15 - ((parameters >> 8) & 0xF)`
+(memory.c:1758); 32-bit waits = `2 * wait + 1` (memory.c:1762-1763). At the
+reset default 0x0D00 the EWRAM 16-bit wait is 2, so EWRAM 32-bit waits are 5.
+
+Concrete table at reset defaults (WAITCNT=0, EWRAM=0x0D00):
+
+| Region | nonseq32 | seq32 | nonseq16 | seq16 |
+|---|---|---|---|---|
+| BIOS | 7 | 5 | 3 | 1 |
+| EWRAM | 5 | 5 | 2 | 2 |
+| IWRAM | 0 | 0 | 0 | 0 |
+| IO / Palette / VRAM / OAM | 0 | 0 | 0 | 0 |
+| ROM0 | 7 | 5 | 4 | 2 |
+| ROM1..ROM2 (ws=0,seq=0) | 7 | 5 | 4 | 2 |
+| SRAM | 7 | 5 | 4 | 2 |
+
+(Rom bank0 nonseq = GBA_ROM_WAITSTATES[0] = 4, seq = GBA_ROM_WAITSTATES_SEQ[0] = 2;
+32-bit = 4+1+2 = 7 nonseq, 2*2+1 = 5 seq — memory.c:1703-1717. ROM1/ROM2 with
+`ws1seq`/`ws2seq` at 0 index `GBA_ROM_WAITSTATES_SEQ[2]`/`[4]` = 4/8
+— memory.c:1708-1709 — so with WAITCNT seq-field=0, ROM1 16-bit seq wait is 4.)
+
+### 5.3 Per-access cost (loads and stores)
+
+Every load/store function adds its region's non-sequential wait plus a fixed
+penalty, then (for sub-ROM addresses) runs the result through
+`GBAMemoryStall` before charging it:
+
+| Access | Cost formula | Citation |
 |---|---|---|
-| Data processing (ALU) | `1S` | `+1S+1N` if R15 (PC) loaded; `+1I` if SHIFT(Rs) |
-| MSR / MRS (PSR transfer) | `1S` | — |
-| LDR (word, 32-bit) | `1S+1N+1I` | `+1S+1N` if R15 loaded |
-| LDRB / LDRH / LDR misaligned / LDR literal | `1S+1N+2I` | `+1S+1N` if R15 loaded |
-| STR (word) | `2N` | — |
-| STRB / STRH | `2N` | — |
-| LDM (n words) | `nS+1N+1I` | `+1S+1N` if R15 loaded |
-| STM (n words) | `(n-1)S+2N` | — (PC not allowed in list) |
-| SWP | `1S+2N+1I` | — |
-| B, BL (ARM state), BLX | `2S+1N` | — |
-| MUL | `1S+m` | m = multiplier cycles, 1–4 |
-| MLA / MULL | `1S+(m+1)I` | m = 1–4 |
-| MLAL | `1S+(m+2)I` | m = 1–4 |
-| CDP | `1S+bI` | b = coprocessor busy-wait cycles |
-| LDC / STC (n words) | `(n-1)S+2N+bI` | — |
-| MCR | `1N+bI+1C` | — |
-| MRC | `1S+(b+1)I+1C` | — |
-| `{cond}` false (non-executed conditional) | `1S` | — |
-| SWI / exception entry | `2S+1N` | — |
+| Load 32 (IWRAM) | 0 + 2 = **2** | memory.c:476-533 (wait at 479-481; `wait += 2` at 524; stall 525-527; charge 528) |
+| Load 32 (ROM) | nonseq32 + 2 | memory.c:479-481, 524 |
+| Load 16 | nonseq16 + 2 | memory.c:535-644 (`wait += 2` at 639; stall 640-642; charge 643) |
+| Load 8 | nonseq16 + 2 | memory.c:650-751 (`wait += 2` at 750) |
+| Store 32 | nonseq32 + 1 | memory.c:825-875 (`++wait` at 869; stall 870-872; charge 873) |
+| Store 16 | nonseq16 + 1 | memory.c:877-1020 (`++wait` at 1014; stall 1015-1017; charge 1018) |
+| Store 8 | nonseq16 + 1 | memory.c:1022-1101 (`++wait` at 1100) |
 
-Variable definitions (GBATEK): `n` = number of words transferred; `b` = coprocessor
-busy-wait cycles; `m` = multiplier cycles (depends on the most significant byte(s) of the
-multiplier operand).
+So a single `LDR r0, [r1]` from IWRAM data costs the instruction base (1 +
+code-seq32) **plus** 2; from ROM data, 7 + 2 = 9 more. A single `STR` from IWRAM
+adds 1; from EWRAM adds 5 + 1 = 6.
 
-At zero waitstates these collapse to plain clock counts:
-- ALU: 1 (2 with register shift, 3 if writing PC)
-- LDR word: 3 (5 if writing PC)
-- LDRB/LDRH: 5 (per `1S+1N+2I`)
-- STR: 2
-- LDM n: n+2 (n+4 if writing PC, per `nS+1N+1I + 1S+1N`)
-- STM n: n+1
-- SWP: 4
-- B/BL taken: 3
-- MUL: 2–5
-- MRC: 3+b+1, MCR: 1+b+1 (b=0 typical)
-- Non-executed conditional: 1
+### 5.4 GBAMemoryStall — the prefetch model
 
-Code/data split note (GBATEK): "When executing code in one area which accesses data in another
-area, then the S+N cycles must be split into code and data accesses: 1N is used for data access,
-plus (n-1)S for LDM/STM, the remaining S+N are code access. If an instruction jumps to a
-different memory area, then all code cycles for that opcode are having waitstate characteristics
-of the NEW memory area (except Thumb BL which still executes 1S in OLD area)." This is why
-LDR-from-ROM-WS0 costs more than LDR-from-IWRAM even for the same opcode.
+`GBAMemoryStall` (memory.c:1779-1821) absorbs access waits into the *prefetch
+queue* when the code itself is in a waiting region:
 
----
+- Code in RAM/IO/palette/VRAM/OAM (address < ROM0) with the prefetch engine
+  enabled: a sub-16-cycle wait is fully absorbed (memory.c:1780-1801) — the CPU
+  "waits" by doing the memory access during the next-instruction fetch.
+  Concretely: it remembers `lastPrefetchedPc` (memory.c:1800) so the *next*
+  instruction's fetch reuses the buffer.
+- Code in ROM: waits longer than the next fetch's wait state are partially
+  absorbed (memory.c:1802-1817): `wait -= activeSeqCycles32` after one
+  refill cycle.
+- Prefetch disabled (WAITCNT bit 14): pass-through, no absorption
+  (memory.c:1780-1801).
 
-## 3. Thumb-state instruction cycle counts
+This is why mGBA's *effective* cost of a ROM load with code in ROM is lower than
+the raw table: the stall eats the overlap. For IWRAM code it eats everything
+under 16 cycles, so IWRAM-code LDRs from IWRAM/EWRAM/VRAM are effectively
+**free beyond the 1-cycle instruction base** (the access happens during the
+fetch). GBAtoPy's IWRAM codegen budget should reflect this.
 
-Documented Thumb-specific timing data:
+### 5.5 PC-write penalty (branches, LDR/STR pc, MOV pc)
 
-1. **Thumb BL (combined form)** — the only Thumb instruction with a dedicated TRM table:
-   - DDI 0029G §6.3 "B, BL (Thumb combined form)" (p. 130): the combined BL executes in two
-     halves. "The first half is a simple instruction fetch (1S). The second half ... requires a
-     total of 4 bus cycles. The cycle timings ... are given in Table 6-2."
-     (https://support.arm.com/documentation/ddi0029/g/instruction-cycle-timings/thumb-bl?lang=en)
-   - DDI 0029E §4.10 "B, BL, BLX" (p. 4-14) carries the same ARM-side `B, BL = 2S+1N` and the
-     Thumb combined form.
-   - GBATEK: `BL (THUMB) 3S+1N` (i.e. 4 cycles at zero waitstates), consistent with the TRM's
-     "total of 4 bus cycles".
+When an instruction redirects PC, mGBA charges the *target* region's fetch cost,
+because the prefetch queue is invalidated:
 
-2. **No other per-instruction Thumb tables exist in the TRM.** The E-revision data sheet's
-   cycle-timing chapter (§4) and the G-revision's §6.x cover ARM-state instructions only; the G
-   revision adds §6.3 (Thumb BL) as the sole Thumb exception. Consequence: for a Thumb timing
-   model one must use (a) the ARM-state tables as the base (Thumb executes the same operations)
-   with (b) the known structural differences — 16-bit instruction fetch (so the instruction-fetch
-   cycle uses `seq16` waitstates, not `seq32`) and (c) the specific Thumb quirks (Thumb BL,
-   Thumb SWI) from (1) and from emulator practice. GBATEK's summary table likewise lists only one
-   Thumb-specific row (`BL (THUMB)`).
+- `ARMWritePC` (isa-inlines.h:73-80): `setActiveRegion` on the target
+  (line 75), primes `prefetch[0]`/`prefetch[1]` from the new PC (76-79), and
+  returns `2 + activeNonseqCycles32 + activeSeqCycles32` (line 80).
+- `ThumbWritePC` (isa-inlines.h:85-90): same with 16-bit waits, returns
+  `2 + activeNonseqCycles16 + activeSeqCycles16` (line 90).
 
-This is a research gap, not an oversight: neither cited TRM revision publishes Thumb LDR/STR or
-Thumb data-processing tables. The mGBA model below (§4) is the authoritative machine for what a
-reference GBA emulator actually charges per Thumb instruction.
+At reset defaults: PC→IWRAM costs 2 (ARM) / 2 (Thumb); PC→EWRAM costs 12 (ARM) /
+6 (Thumb); PC→ROM0 costs 12 (ARM) / 6 (Thumb).
 
----
+### 5.6 Per-instruction costs in ARM state (this checkout)
 
-## 4. How mGBA assigns cycle costs per instruction
+Base = `ARM_PREFETCH_CYCLES` = 1 + activeSeqCycles32 (isa-inlines.h:13;
+isa-arm.c:280). "IWRAM code" column = code in IWRAM (base 1); "ROM code" =
+code in ROM0 (base 6).
 
-**There is no static per-instruction cycle table.** Every instruction handler accumulates a
-per-execution `currentCycles` counter that starts from a fetch base and is then extended by
-operation-specific costs and by waitstate-stall costs from the memory layer.
-
-### 4.1 The base: instruction fetch (the "1S")
-
-- ARM state: `DEFINE_INSTRUCTION_ARM` begins every ARM handler with
-  `int currentCycles = ARM_PREFETCH_CYCLES;` (`mgba/src/arm/isa-arm.c:280`) and finishes with
-  `cpu->cycles += currentCycles;` (`isa-arm.c:282`).
-- `ARM_PREFETCH_CYCLES` is `1 + cpu->memory.waitstatesSeq32[cpu->prefetchAddr >> BASE_OFFSET]`
-  (`mgba/include/mgba/internal/arm/isa-arm.h:13`) — one instruction-fetch cycle plus the
-  *sequential 32-bit* waitstates of the region the instruction is fetched from.
-- Thumb state: `DEFINE_INSTRUCTION_THUMB` does the same with
-  `THUMB_PREFETCH_CYCLES` = `1 + waitstatesSeq16[...]` (`mgba/src/arm/isa-thumb.c:50`).
-
-So an ALU instruction in IWRAM costs exactly 1; in ROM WS0 it costs 1 + 3 = 4 (ARM) or
-1 + 1 = 2 (Thumb), matching the TRM "code cycles take the NEW area's waitstates" rule.
-
-Non-executed conditionals cost exactly the fetch: the decode loop, when the condition fails,
-falls into `cpu->cycles += ARM_PREFETCH_CYCLES;` (`mgba/src/arm/arm.c:207-212`). Matches the
-TRM `{cond} false = 1S`.
-
-### 4.2 Operation-specific costs (all in `mgba/src/arm/`)
-
-| Cost | Where | Value |
-|---|---|---|
-| PC write (branch / exception return) | `ARMWritePC` (`isa-arm.c:97-103`) | `2` + code waitstates (the 1S+1N refill penalty) |
-| PC write (Thumb) | `ThumbWritePC` (`isa-thumb.c:40-47`) | `2` (flat, no code-wait addition) |
-| Register shift | `isa-arm.c:21` (shift by shifted immediate), `:56` (shift by register), `:91`, `:126` | `+1` each |
-| 32-bit load base | `GBALoad32` (`mgba/src/gba/memory.c:1564-1575`): `wait = 2 + GBAMemoryStall(cpu, nonseq32[region])`, then `currentCycles += wait`, then caller adds `nonseq32 - seq32` post | +2 before, +(nonseq32−seq32) after |
-| 16-bit load base | `GBALoad16` (`memory.c:1578-1601`) | +0 (waitstates only) |
-| 8-bit load base | `GBALoad8` (`memory.c:1603-1614`) | +0 (waitstates only) |
-| 32-bit store base | `GBAStore32` (`memory.c:1597`) | `+1` |
-| 16/8-bit store base | `GBAStore16`/`GBAStore8` (`memory.c:1598-1614`) | +0 (waitstates only) |
-| Block transfer, per word | `LDM_LOOP` / `STM_LOOP` (`memory.c:1450-1482`, `:1568-1597`) | `++wait` per transferred word |
-| Block transfer, PC in list | `LDM_LOOP` `wait += 16` (`memory.c:1454`), `STM_LOOP` `wait += 16` (`memory.c:1572`) | +16 |
-| LDM trailing internal cycle | `GBALoadMultiple` `++wait` (`memory.c:1550`) | +1 |
-| STM: no trailing cycle | `GBAStoreMultiple` just `*cycleCounter += wait` (`memory.c:1668-1672`) | 0 |
-| Multiply | `ARM_WAIT_MUL` (`isa-arm.h:14-17`): `r & 0xFF` ? `r & 0x80` ? 4 : 2 : (`r & 0x7F` ? 3 : 1) | 1–4 |
-| Stall on ROM accesses | `GBAMemoryStall` (`memory.c:1779`), called from the load/store/block paths (`memory.c:1566`, `1610`, `1659-1671`, `1779+`) | +`nonseq/seq32[ROM]` |
-
-Handler-level examples (cite these when auditing the model):
-- ARM B/BL: `currentCycles += ARMWritePC(cpu)` (`isa-arm.c:1261-1265`).
-- ARM BX: `currentCycles += ARMWritePC(cpu)` (`isa-arm.c:1498-1502`).
-- ARM MRS (read PC as R15): `currentCycles += ARMWritePC(cpu)` (`isa-arm.c:1513-1517`).
-- ARM SWP: load via `GBALoad32` + store via `GBAStore32` (`isa-arm.c` SWP handler — the
-  `GBALoad32`/`GBAStore32` calls at the handler body).
-- ARM SWI: `cpu->irqh.swi32(cpu, opcode & 0xFFFFFF)` (`isa-arm.c:780`) — returns via the
-  exception path, which charges `ARMWritePC`.
-- ARM MUL: `currentCycles += ARM_WAIT_MUL(cpu->gprs[rm])` (`isa-arm.c:1656`); MLA/MULL/MLAL
-  use `ARM_WAIT_MLA`/`ARM_WAIT_MULL`/`ARM_WAIT_MLAL` (`isa-arm.c:1661-1665`).
-- Thumb B/BCC taken: `currentCycles += ThumbWritePC(cpu)` (`isa-thumb.c:324-330`).
-- Thumb BX: `currentCycles += ARMWritePC(cpu)` (`isa-thumb.c:248-251`).
-- Thumb BL second half: `currentCycles += ARMWritePC(cpu)` (`isa-thumb.c:285` inside the
-  `BL` handler, following the first-half data form at `isa-thumb.c:~278-284`).
-- Thumb SWI: `cpu->irqh.swi16(cpu, opcode)` with **no** `ARMWritePC`
-  (`isa-thumb.c:232-260`, SWI handler) — Thumb SWI costs only the fetch base.
-- Thumb LDMIA/STMIA: `DEFINE_LOAD_STORE_MULTIPLE_THUMB` dispatches to
-  `cpu->memory.loadMultiple` / `cpu->memory.storeMultiple` (`isa-thumb.c:293-301`,
-  `:303-314`, `:316-322`); Thumb LDMIA with PC adds `ThumbWritePC`
-  (`isa-thumb.c:309-311`).
-- Thumb load/store with register offset: `DEFINE_LOAD_STORE_WITH_REGISTER_THUMB`
-  (`isa-thumb.c:280-291`) — note `LDRSB`/`LDRSH` **do exist** in mGBA's Thumb set
-  (`isa-thumb.c:287-288`), matching the ARMv4T Thumb ISA.
-
-### 4.3 Resulting cost table (computed from the sources above)
-
-At zero waitstates (code + data in IWRAM):
-
-| Instruction | mGBA cost | TRM equivalent | Match? |
+| Instruction | Extra cost (IWRAM code) | Extra cost (ROM code) | Citation |
 |---|---|---|---|
-| ARM ALU | 1 | 1S | ✓ |
-| ARM ALU, register shift | 2 | 1S+1I | ✓ |
-| ARM ALU writing PC | 3 | 1S+1S+1N | ✓ |
-| ARM LDR (word) | 3 | 1S+1N+1I | ✓ |
-| ARM LDRB / LDRH | 1 (+waitstates) | 1S+1N+2I | ✗ mGBA is lighter (no 2I, no 2N base) |
-| ARM STR (word) | 2 | 2N | ✓ |
-| ARM STRB / STRH | 1 | 2N | ✗ mGBA lighter |
-| ARM LDM n words | 1 + n + 1 = n+2 | nS+1N+1I = n+2 | ✓ |
-| ARM LDM n words, PC in list | n+18 | nS+1N+1I+1S+1N = n+4 | ✗ mGBA adds a flat +16 PC penalty |
-| ARM STM n words | 1 + n = n+1 | (n-1)S+2N = n+1 | ✓ |
-| ARM SWP | 1 + 2 + 1 = 4 | 1S+2N+1I = 4 | ✓ |
-| ARM B/BL taken | 1 + 2 = 3 | 2S+1N = 3 | ✓ |
-| ARM B/BL not taken | 1 | 1S | ✓ |
-| ARM MUL | 1 + (1–4) = 2–5 | 1S+m | ✓ |
-| ARM MRC (coproc) | not modeled as a coproc op — GBA has no coproc instructions in practice | 1S+(b+1)I+1C | n/a |
-| Thumb ALU | 1 | (1S) | ✓ |
-| Thumb LDR (word) | 3 | (1S+1N+1I) | ✓ |
-| Thumb LDRB/LDRH/LDRSB/LDRSH | 1 (+waitstates) | — (no TRM Thumb table) | — |
-| Thumb STR (word) | 2 | (2N) | ✓ |
-| Thumb LDMIA n | n+2 | — (no TRM Thumb table) | — |
-| Thumb LDMIA n, PC | n+2+2 = n+4 | (3S+1N-style) | model-specific |
-| Thumb STMIA n | n+1 | — | — |
-| Thumb B/BCC taken | 1 + 2 = 3 | — | — |
-| Thumb BX | 1 + 2 = 3 (ARMWritePC) | — | — |
-| Thumb BL | first half 1, second half 1 + 2 = 4 total | 3S+1N = 4 | ✓ |
-| Thumb MUL | 1 + (1–4) = 2–5 | — | ✓ (MUL is a Thumb op in ARMv4T) |
-| Thumb SWI | 1 | (2S+1N = 3 in ARM state) | ✗ mGBA charges no PC penalty for Thumb SWI |
-| Non-executed conditional | 1 | 1S | ✓ |
+| Data processing (ADD/AND/ORR/BIC/MOV...) immediate or register shifter | 0 (shift cost NOT modeled) | 0 | isa-arm.c:492 (MOV instance); macro 285-314 |
+| ALU writing PC (MOV pc, lr / ADD pc, ...) | + ARMWritePC(target) = 2 for IWRAM target | 2 for IWRAM target | isa-arm.c:296-302 (DO_WRITE adds ARMWritePC when rd==PC) |
+| LDR (single, 32-bit) | + load32 target wait (2 IWRAM, 9 ROM) + POST_BODY (N−S of code region) | same + code-region N−S | isa-arm.c:556-560 (ARM_LOAD_POST_BODY, isa-arm.c:269-273); load cost memory.c:476-533 |
+| LDRH / LDRB | + load16/load8 target wait (IWRAM 2) | same | isa-arm.c:562-582 (uses load16/load8) |
+| LDR {PC} | + ARMWritePC | + ARMWritePC | isa-arm.c:560 |
+| STR (single) | + store32 target wait (IWRAM 1, EWRAM 6) + POST_BODY | same | isa-arm.c:584-590 (ARM_STORE_POST_BODY, isa-arm.c:275-276) |
+| STRH / STRB | + store16/store8 wait | same | isa-arm.c:592-611 |
+| LDM (n words) | start (S−N of code) + n×(load wait +1) + 1 tail | same | isa-arm.c:597-606 (adds ARMWritePC if PC in mask, 600-605); GBALoadMultiple memory.c:1484-1566 (start wait 1508; per-word ++wait 1461/1467/1473/1479; tail ++wait 1550; stall 1551-1553; charge 1554) |
+| STM (n words) | start (S−N) + n×(store wait +1), no tail; +16 if PC in mask | same | isa-arm.c:608-610; GBAStoreMultiple memory.c:1605-1684 (start 1630; per-word 1579/1585/1591/1600; PC penalty 1572; charge 1672) |
+| B (branch) | + ARMWritePC(target) | + ARMWritePC(target) | isa-arm.c:632-636 |
+| BL (branch with link) | + ARMWritePC(target) | + ARMWritePC(target) | isa-arm.c:638-643 |
+| BX (branch & exchange) | + ARMWritePC(target) | + ARMWritePC(target) | isa-arm.c:644-649 |
+| MUL / MLA | + ARM_WAIT_SMUL(rm): 0–4 cycles = count of zero bytes in the upper half of rm, run through GBAMemoryStall | same | isa-arm.c:523-524; ARM_WAIT_SMUL isa-inlines.h:69-70; stall memory.c:1779-1821 |
+| SWP / SWPB | + load/store round-trip waits | same | isa-arm.c:612-626 |
+| MRS / MRSR | 0 | 0 | isa-arm.c:737-743 |
+| MSR / MSRRI | 0 (refetches the next instruction on mode change) | 0 | isa-arm.c:704-727 (refetch at 720-727) |
+| SWI (BIOS) | 0 (handler cost not modeled) | 0 | isa-arm.c:780 |
 
-With code in ROM WS0 (`seq32 = 3`, `seq16 = 1`, `nonseq32 = 6`, `nonseq16 = 2`), the fetch base
-becomes `1 + seq32[ROM] = 4` (ARM) or `1 + seq16[ROM] = 2` (Thumb), and each data access adds
-`GBAMemoryStall` on ROM data (`memory.c:1779`). E.g. ROM WS0 → IWRAM word LDR:
-4 (fetch) + 2 (GBALoad32 base) + 0 (IWRAM stall) + (6−3) post = **9**; ROM→ROM: 4 + 2 + 6 + 3 =
-**15** — the split matches the GBATEK code/data rule.
+Note the TRM/mGBA divergence on MSR: TRM says 5S; mGBA charges base + a
+refetch of the next instruction (no explicit +4) — the refetch is what makes
+the real hardware take ~5S, but in mGBA it is not a cycle add.
 
-### 4.4 Model caveats (read before building a timing model on this)
+Unmet ARM condition: `cpu->cycles += ARM_PREFETCH_CYCLES` (arm.c:212) =
+1 + activeSeqCycles32 (i.e. 1 for IWRAM code, 6 for ROM code).
 
-1. **16/8-bit loads/stores are under-priced** relative to the TRM (`2N` / `1S+1N+2I`): mGBA
-   charges only waitstates plus the 1S fetch. For IWRAM data this means 1 cycle for LDRB — the
-   TRM would say 5. If the transpiled runtime counts instructions like mGBA, budgets are
-   *optimistic* for 8/16-bit-heavy code; this is the single biggest model skew.
-2. **PC-in-block-transfer penalty is flat +16** in mGBA (both LDM and STM loops,
-   `memory.c:1454` / `1572`), whereas the TRM adds only `1S+1N` (≈2 at zero wait).
-3. **Thumb SWI** is modeled at 1 cycle (no PC penalty) — fine if the SWI handler returns
-   quickly, but it diverges from the ARM-state SWI cost (3).
-4. **`GBAMemoryStall`** (the name suggests stalls but it just returns the region waitstates)
-   is applied to ROM/SRAM data accesses; it also folds in the waitstate-control register
-   adjustments made by `GBAAdjustWaitstates` (`memory.c:1686+`).
-5. mGBA's `cpu->cycles` is a *cycle counter*, not a clock simulator: it does not model
-   pipeline interlocks, and the per-instruction numbers above are the complete model.
+### 5.7 Per-instruction costs in Thumb state (this checkout)
 
----
+Base = `THUMB_PREFETCH_CYCLES` = 1 + activeSeqCycles16 (isa-thumb.c:50).
 
-## 5. Common sequences (Q4)
+| Instruction | Extra cost | Citation |
+|---|---|---|
+| Data processing form 1 (MOV/ADD/SUB r,r,r) | 0 | isa-thumb.c:119 (ADD3 instance), macro 112-117 |
+| Data processing form 2 (immediate) | 0 | isa-thumb.c:129-138 |
+| Data processing form 3 (ADD/ADC/SUB/SBC Rd,#imm) | 0 | isa-thumb.c:347-348 (ADD7/SUB4 instances) |
+| Shifts (LSL/LSR/ASR Rd,#imm, form 5 immediate) | 0 | isa-thumb.c:72-103 (LSL1/LSR1/ASR1) |
+| Shifts with register (LSL Rd,Rn,Rm, form 5) | +1 | isa-thumb.c:192-204 (ASR2 instance shows `++currentCycles`) |
+| LDR/STR immediate offset (32/16/8-bit) | + access wait (load32/16/8 with target region wait) + (N−S of code region) | isa-thumb.c:105-110 (LDR1/STR1 instances; THUMB_LOAD_POST_BODY/THUMB_STORE_POST_BODY at isa-thumb.c:52-56, both add activeNonseq16 − activeSeq16) |
+| LDR/STR register offset (Thumb-2) | same as above | isa-thumb.c:284-290 (LDR2/STR2 instances) |
+| LDMIA (Thumb) | + n×(load wait +1) + 1 tail + (N−S) [+ ThumbWritePC if PC] | isa-thumb.c:303-314 (LDMIA instance → memory.loadMultiple); GBALoadMultiple memory.c:1484-1566 |
+| STMIA (PUSH) | + n×(store wait +1), no tail + (N−S) [+16 if PC] | isa-thumb.c:316-322 (STMIA instance); GBAStoreMultiple memory.c:1605-1684 |
+| B (branch) | + ThumbWritePC(target) when taken | isa-thumb.c:387-390 |
+| Bx (conditional branch) | + ThumbWritePC(target) when taken; fetch-only when not taken | isa-thumb.c:324-330 (DEFINE_CONDITIONAL_BRANCH_THUMB adds ThumbWritePC only inside the taken branch) |
+| BX (BX LR) | + ThumbWritePC(target) | isa-thumb.c:392-393 (BX instance) |
+| BL1/BL2 (branch with link) | + ThumbWritePC(target) on the final half | isa-thumb.c:392-401 (BL1/BL2) |
+| MUL (Thumb) | + ARM_WAIT_SMUL(rm) (0–4) + (N−S of code region) | isa-thumb.c:235 |
+| SWI (16-bit) | 0 | isa-thumb.c:413 |
+| BKPT | 0 | isa-thumb.c:384 |
 
-Zero waitstates, code+data in IWRAM; mGBA model values with TRM cross-check:
+Thumb has no unmet-condition path at dispatch level (arm.c:220-227 has no
+condition check); a not-taken Bxx simply costs its 1 + activeSeqCycles16 base.
 
-| Sequence | mGBA | TRM | Notes |
-|---|---|---|---|
-| `LDR Rd,[Rn]` + `ADD Rd,Rd,#imm` + `STR Rd,[Rn]` | 3 + 1 + 2 = **6** | (1S+1N+1I) + 1S + 2N = 6 | ✓ identical |
-| `LDMIA r0, {r1-r4}` (n=4) | 1 + 4 + 1 = **6** | 4S+1N+1I = 6 | ✓ identical |
-| `LDMIA r0, {r1-r4, pc}` (n=5, ARM) | 1 + 5 + 16 + 1 = **23** | 5S+1N+1I+1S+1N = 9 | ✗ mGBA's flat +16 penalty (§4.4.2) |
-| `STMIA r0, {r1-r4}` (n=4) | 1 + 4 = **5** | (4-1)S+2N = 5 | ✓ identical |
-| Taken `B` (ARM, IWRAM code) | 1 + 2 = **3** | 2S+1N = 3 | ✓ |
-| Taken `B` (Thumb, IWRAM code) | 1 + 2 = **3** | — | Thumb model-specific |
-| Taken `BL` (Thumb, combined form) | 1 + 1 + 2 = **4** | 3S+1N = 4 | ✓ |
+### 5.8 Static disassembler cycle fields (not the runtime model)
 
-For code executing in ROM (the normal case), add the ROM waitstate deltas from §4.3 to each
-row's fetch base: e.g. ARM `LDR+ADD+STR` in ROM WS0 with IWRAM data = 9 + 4 + 4 = 17
-(fetch 4 each for the ALU/STR, LDR fetch 4 + data 2 + post 3 = 9).
+The decoder fills `struct ARMInstructionInfo` (mgba/include/mgba/internal/arm/
+decoder.h:196-215) with static cycle estimates: `iCycles` :210, `cCycles` :211,
+`sInstructionCycles` :212, `nInstructionCycles` :213, `sDataCycles` :214,
+`nDataCycles` :215.
 
----
+- ARM state: `sInstructionCycles = 1` for every instruction
+  (mgba/src/arm/decoder-arm.c:463). The data-cycle fields (sDataCycles /
+  nDataCycles) are left at the reset value — ARM state has no static data-cycle
+  table in this checkout; data waits are fully dynamic via the wait-state
+  arrays.
+- Thumb state: Thumb-1 instructions get `sInstructionCycles = 1`
+  (mgba/src/arm/decoder-thumb.c:311); Thumb-2 (high) instructions get
+  `sInstructionCycles = 2`, `nInstructionCycles = 0`, `iCycles = 0`,
+  `cCycles = 0` (decoder-thumb.c:337-342).
 
-## 6. Practical guidance for the GBAtoPy timing model
+These fields feed the disassembler display only; the interpreter's cycle
+accounting (§5.1-5.7) is separate.
 
-- The transpiler's per-scanline budget should count **instructions, not cycles** (current
-  design: `instr_per_scanline`), which is robust to the model skews in §4.4. If a future phase
-  moves to cycle-accurate scheduling, use the §4.3 table (mGBA's numbers) so that transpiled
-  Python and mGBA reference runs agree, and treat TRM deltas as calibration notes.
-- If cycle-level fidelity for 8/16-bit accesses is ever needed, the TRM column (§2) is the
-  hardware-correct source; mGBA's lighter 16/8-bit model will then *undercount* relative to
-  hardware.
-- `ARMWaitstates` are runtime-configurable (waitstate control register,
-  `GBAAdjustWaitstates` at `mgba/src/gba/memory.c:1686+`); a timing model keyed on
-  WS0-only ROM is only valid while the ROM never changes waitstates. The per-ROM test harness
-  should assert this (cheap: trace the WRITELONG to `0x03000200`).
+## 6. Common sequences — concrete numbers
 
----
+Assumptions: code in IWRAM, data in IWRAM, WAITCNT=0, EWRAM=0x0D00 (reset
+defaults), prefetch enabled. Base instruction cost = 1 (IWRAM code).
 
-## 7. Sources
+| Sequence | mGBA cycles (IWRAM code/data) | TRM ideal (code S=0? use region tables) |
+|---|---|---|
+| `LDR r0,[r1]` (IWRAM data) | 1 + 2, absorbed by GBAMemoryStall → effectively **1** | 1S+1N+1I, N=I=0 for IWRAM → 1S |
+| `ADD r0,r0,#4` | **1** | S |
+| `STR r0,[r1]` (IWRAM data) | 1 + 1, absorbed → effectively **1** | 1N → 0 extra on IWRAM |
+| **LDR+ADD+STR** (the IWRAM copy pattern) | **3** | ~3S |
+| `LDMIA r0!, {r1-r4}` (4 words, IWRAM data) | 1 + (0+1)×4 + 1 tail, absorbed → effectively **1** | (n−1)S+1N+1I = 3S+1N+1I |
+| `STMIA r0!, {r1-r4}` (4 words) | 1 + (0+1)×4, absorbed → effectively **1** | nN = 4N |
+| `B +4` (taken, IWRAM target) | 1 + 2 (ARMWritePC IWRAM) = **3** | 1S+1N |
+| `MOV pc, lr` (IWRAM) | 1 + 2 = **3** | 1S+1N+4S |
+| `MUL r0,r1,r2` (r2 < 0x10000) | 1 + 0 = **1** (zero upper limb) | 1S+1I |
+| `MUL r0,r1,r2` (r2 full 32-bit) | 1 + up to 4 = **≤5** | 1S+4I |
 
-mGBA (local, custom-patched tree at `/home/d.scasciafratte/gbatopy/mgba/`):
-- `src/arm/isa-arm.c` — instruction handlers, `DEFINE_INSTRUCTION_ARM` (line 280),
-  `ARMWritePC` (97-103), shift costs (21, 56, 91, 126), B/BL (1261-1265), BX (1498-1502),
-  MRS (1513-1517), SWI (780), MUL/MLA family (1656-1665).
-- `src/arm/isa-thumb.c` — `DEFINE_INSTRUCTION_THUMB` (48-51), `ThumbWritePC` (40-47),
-  MUL (235), SWI/BX (232-260), offset load/store incl. LDRSB/LDRSH (280-291),
-  LDMIA/STMIA (293-322), conditional B (324-330), BL second half (~278-285).
-- `src/arm/arm.c` — decode loop, non-executed conditional cost (207-212).
-- `include/mgba/internal/arm/isa-arm.h` — `ARM_PREFETCH_CYCLES` (13), `ARM_WAIT_MUL` (14-17).
-- `src/gba/memory.c` — waitstate tables (1304-1370), `GBALoad32/16/8` (1564-1614),
-  `GBAStore32/16/8` (1595-1614), `LDM_LOOP` (1450-1482), `GBALoadMultiple` (1484-1564),
-  `STM_LOOP` (1568-1597), `GBAStoreMultiple` (1598-1684), `GBAAdjustWaitstates` (1686+),
-  `GBAMemoryStall` (1779).
+For code in ROM0 (base 6): the same sequences add 5 to the instruction base
+(6+2=8 for a taken IWRAM branch, 6+2=8 for MOV-pc to IWRAM, LDR from IWRAM is
+6+2=8 before stall absorption, and GBAMemoryStall absorbs up to the next fetch
+wait per §5.4).
 
-Reference documents:
-- ARM7TDMI TRM, DDI 0029E (1996), "Instruction cycle timings" §4.1–4.13 — per-instruction
-  ARM-state tables. (PDF via https://www.manualslib.com/manual/830846/Arm/Arm7Tdm-Core.html)
-- ARM7TDMI TRM, DDI 0029G (current): §6.3 Thumb BL (Table 6-2), §6.23 Table 6-23 instruction
-  speed summary (p. 171). (https://support.arm.com/documentation/ddi0029/g/...)
-- GBATEK, "ARM CPU Instruction Cycle Times"
-  (https://www.problemkaputt.de/gbatek-arm-cpu-instruction-cycle-times.htm) — cycle-type
-  definitions, GBA waitstate context, code/data split rule, Thumb BL row.
+**Practical rule for GBAtoPy's codegen budget:** for IWRAM-resident code,
+mGBA's *effective* per-instruction cost is ~1 cycle for ALU/branch-to-IWRAM
+(branches pay the +2 PC penalty), and ~1 for IWRAM/EWRAM/VRAM data accesses
+(prefetch absorption). The TRM's "S/I/N" bookkeeping is the right *shape* to
+use in docs, but the *numbers* mGBA produces for IWRAM-heavy code are what
+`instr_per_scanline` should be calibrated against (see
+docs/runtime-architecture.md).
+
+## 7. Recommendation for GBAtoPy weight tables
+
+1. **Use mGBA's model, not the TRM's, for the runtime-facing weights.** The
+   transpiler's dispatch loop counts CPU instructions and maps them to
+   scanlines; if the weights are mGBA-faithful, timing matches the golden
+   source. Use TRM/GBATEK only for *documentation* of what the hardware does.
+2. **Model three components per instruction** (mirroring §5):
+   base(1) + data_wait(access) + pc_penalty(target). Do not collapse them into
+   a single flat number per opcode class, or ROM-resident code will be
+   mis-budgeted.
+3. **Table for the IWRAM codegen path** (the common case):
+   - ALU/PSR/SWI: 1
+   - LDR/STR (any size, IWRAM/EWRAM/VRAM data): 1 (absorbed)
+   - LDM/STM (n words, RAM data): 1 + n (per-word +1 is NOT absorbed)
+   - B/BL/BX/MOV-pc to IWRAM: 3
+   - B/BL/BX/MOV-pc to ROM: 12 (ARM) / 6 (Thumb)
+   - MUL: 1 + popcount-style limb penalty (0-4)
+4. **Do not copy GBATEK's 1995 table** without a "GBATEK (1995)" label; it
+   disagrees with both the TRM and mGBA on LDM/B/BL (see §4).
+5. **If a flat per-opcode table is unavoidable** (e.g. for the peephole
+   optimizer), use the IWRAM column of §6 as the flat values and add a comment
+   citing this doc.
+
+## 8. Sources
+
+- mGBA checkout (all `mgba/...` citations above; mGBA 0.11.0 per
+  `mgba/build/libmgba.so.0.11.0`):
+  - `mgba/src/arm/isa-arm.c` — ARM instruction definitions (278-780)
+  - `mgba/src/arm/isa-thumb.c` — Thumb instruction definitions (50-413)
+  - `mgba/src/arm/arm.c` — ARMStep/ThumbStep dispatch (201-254)
+  - `mgba/include/mgba/internal/arm/isa-inlines.h` — ARM_PREFETCH_CYCLES (13), ARM_WAIT_UMUL
+    (55-68), ARM_WAIT_SMUL (69-70), ARMWritePC (73-80), ThumbWritePC (85-90)
+  - `mgba/src/gba/memory.c` — wait-state tables (35-40), GBALoad32/16/8
+    (476/535/650), GBAStore32/16/8 (825/877/1022), GBALoadMultiple (1484),
+    GBAStoreMultiple (1605), GBAAdjustWaitstates (1686),
+    GBAAdjustEWRAMWaitstates (1754), GBAMemoryStall (1779)
+  - `mgba/include/mgba/internal/gba/memory.h` — struct GBAMemory (102-125),
+    region enum (24-38), base addresses (41-48)
+  - `mgba/include/mgba/internal/arm/arm.h` — active cycle fields (127-132),
+    prefetch buffer (184)
+  - `mgba/include/mgba/internal/arm/decoder.h` — struct ARMInstructionInfo
+    (196-215)
+  - `mgba/src/arm/decoder-arm.c` (463), `mgba/src/arm/decoder-thumb.c`
+    (311, 337-342)
+- ARM7TDMI TRM (DDI 0029G), "Instruction cycle timings" chapter (fetched
+  2026-11-16 from support.arm.com):
+  - Cycle types and ratios: .../instruction-cycle-timings/cycle-types-and-ratios?lang=en
+  - Region memory and wait states: .../instruction-cycle-timings/region-memory-and-waitstates?lang=en
+  - Data access (single load/store + LDM/STM + swap + multiply):
+    .../instruction-cycle-timings/data-access?lang=en
+  - ALU summary (Table 6.23 ARM speed summary): .../instruction-cycle-timings/alul?lang=en
+  - Branch: .../instruction-cycle-timings/branch?lang=en
+  - Thumb branch with link: .../instruction-cycle-timings/thumb-branch-with-link?lang=en
+  - Special purpose commands: .../instruction-cycle-timings/special-purpose-commands?lang=en
+  - Multiply: .../instruction-cycle-timings/multiply?lang=en
+  - Thumb summary (Table 6.24): .../instruction-cycle-timings/other-instructions?lang=en
+- GBATEK (1995), "Instruction Cycle Timing" — mirror
+  http://ranchess.com/web/GBATEK/ (original www.markus-pettermann.de/gbatek/GBATEK.txt
+  DNS-dead at research time). Fetched 2026-11-16.

@@ -44,10 +44,12 @@ def _save_sram():
 _interp_cpu = None
 _halt_reason = None  # None, "any" (Halt), or "vblank" (VBlankIntrWait)
 _swi_lr = None  # Save LR_svc when SWI halts CPU
+# IRQ entry latency countdown, used when the transpile-time IRQ-latency option is on
+_irq_entry_countdown = 0
 _swi_caller_pc = None  # Save PC (caller's return address) when SWI halts
-_sound_work_area = None  # Sound driver work area pointer (SWI 0x19)
-_sound_mode = 0  # Sound driver mode (SWI 0x1A)
-_sound_vsync_enabled = True  # VSync sound processing enabled (SWI 0x1F)
+_sound_work_area = None  # Sound driver work area pointer (SWI 0x1A)
+_sound_mode = 0  # Sound driver mode (SWI 0x1B)
+_sound_vsync_enabled = True  # VSync sound processing enabled (SWI 0x28/0x29)
 
 
 def swi_handler(swi_field):
@@ -241,6 +243,8 @@ def swi_handler(swi_field):
         else:
             registers[0] = (registers[0] + _cfs_count * 4) & 0xFFFFFFFF
             registers[1] = (registers[1] + _cfs_count * 4) & 0xFFFFFFFF
+    elif swi_num == 0x0D:  # GetBiosChecksum - returns 0xBAAE187B in R0
+        registers[0] = 0xBAAE187B
     elif swi_num == 0x09:  # ArcTan
         registers[0] = arm7tdmi_instance.bios.swi_arctan(registers[0]) & 0xFFFF
     elif swi_num == 0x0A:  # ArcTan2
@@ -278,34 +282,35 @@ def swi_handler(swi_field):
         arm7tdmi_instance.bios.swi_diff_unfilter(registers[0], registers[1], is_16bit=False)
     elif swi_num == 0x18:  # Diff16bitUnFilter
         arm7tdmi_instance.bios.swi_diff_unfilter(registers[0], registers[1], is_16bit=True)
-    elif swi_num == 0x19:  # SoundDriverInit
+    elif swi_num == 0x19:  # SoundBias
+        # SOUNDBIAS write; mGBA's HLE BIOS treats this as a stub
+        pass
+    elif swi_num == 0x1A:  # SoundDriverInit
         # Store sound driver work area pointer for later use
         global _sound_work_area
         _sound_work_area = registers[0]
-    elif swi_num == 0x1A:  # SoundDriverMode
+    elif swi_num == 0x1B:  # SoundDriverMode
         # Store sound driver mode
         global _sound_mode
         _sound_mode = registers[0]
-    elif swi_num == 0x1B:  # SoundDriverMain
+    elif swi_num == 0x1C:  # SoundDriverMain
         # Main sound driver processing - minimal (pygame handles audio)
         pass
-    elif swi_num == 0x1C:  # SoundDriverVSync
+    elif swi_num == 0x1D:  # SoundDriverVSync
         # VBlank sound processing - minimal
         pass
-    elif swi_num == 0x1D:  # SoundChannelClear
+    elif swi_num == 0x1E:  # SoundChannelClear
         # Clear sound channels - no-op (pygame handles channels)
         pass
-    elif swi_num == 0x1E:  # MidiKey2Freq
+    elif swi_num == 0x1F:  # MidiKey2Freq
         # Convert MIDI key to frequency
         # r1 = MIDI key number (fixed-point with 8-bit fractional part)
         # Formula: freq = 440 * 2^((key - 69) / 12)
+        # The ONLY sound SWI mGBA's HLE BIOS implements; the rest are stubs.
         key_fixed = registers[1]
         key = key_fixed / 256.0
         freq = 440.0 * (2.0 ** ((key - 69.0) / 12.0))
         registers[0] = int(freq * 256) & 0xFFFFFFFF
-    elif swi_num == 0x1F:  # SoundVariableSet
-        # Set sound variable - no-op (pygame handles audio)
-        pass
     elif swi_num == 0x28:  # SoundDriverVSyncOff
         # Disable VSync sound processing
         global _sound_vsync_enabled
@@ -355,11 +360,12 @@ def _sync_state_from_cpu(registers, cpsr):
                 _b['r10'] = _ib.get('r10', 0); _b['r11'] = _ib.get('r11', 0)
                 _b['r12'] = _ib.get('r12', 0)
 
-def _interp_fallback(registers, cpsr, max_steps=2000, irq_return_pc=None):
+def _interp_fallback(registers, cpsr, max_steps=2000, irq_return_pc=None, _irq_check=None):
     global _interp_cpu
     global _cpu_halted, _halt_reason, _swi_lr, _swi_caller_pc
     _sync_state_to_cpu(registers, cpsr)
     _step_count = 0
+    _cycle_count = 0
     # Yield every 10 steps to allow IRQ delivery (AGENTS.md §1 invariant #1)
     _YIELD_INTERVAL = 10
     while _step_count < max_steps:
@@ -391,8 +397,9 @@ def _interp_fallback(registers, cpsr, max_steps=2000, irq_return_pc=None):
         # if not (0x08000000 <= _pc < 0x0A000000):
         #     break
         _old_pc = _pc
-        _interp_cpu.step()
+        _c = _interp_cpu.step()
         _step_count += 1
+        _cycle_count += _c
         # Yield periodically to allow IRQ delivery
         if _step_count > 0 and _step_count % _YIELD_INTERVAL == 0:
             break
@@ -416,8 +423,27 @@ def _interp_fallback(registers, cpsr, max_steps=2000, irq_return_pc=None):
             _swi_lr = getattr(_interp_cpu, '_swi_lr', None)
             _swi_caller_pc = getattr(_interp_cpu, '_swi_caller_pc', None)
             break
+        # Per-step IRQ delivery (F498): an IRQ armed by an interpreter-resident
+        # instruction (e.g. an IE write making an already-pending VBlank deliverable)
+        # must fire at the NEXT instruction, not after the batch returns — mGBA
+        # checks per-instruction. Deferred delivery measured on irq_delay: ours
+        # delivered after the 9-instruction IWRAM snippet (TM0D=52) where mGBA
+        # fires mid-snippet at 0x03000458 (TM0D=150). Gate order mirrors hardware:
+        # pending IF&IE, then CPSR.I mask, then IME. After a delivery cpsr.I is
+        # set, so this gate blocks re-delivery until the handler resumes — no
+        # extra guard needed. Sync is paid only when the cheap gate passes.
+        if _irq_check is not None:
+            _irqa = getattr(memory, '_interrupts', None)
+            if _irqa is not None and (_irqa.if_reg & _irqa.ie_reg):
+                if not ((_interp_cpu.cpsr >> 7) & 1):
+                    _ime_live = (memory.io[0x208] | (memory.io[0x209] << 8)) & 0x0001
+                    if _ime_live:
+                        _sync_state_from_cpu(registers, cpsr)
+                        _irq_check()
+                        _sync_state_to_cpu(registers, cpsr)
+                        continue  # re-evaluate bounds/dispatch table at the new PC
     _sync_state_from_cpu(registers, cpsr)
-    return _step_count
+    return _step_count, _cycle_count
 
 def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale=1, max_instrs=10000000, pc_trace=None, trace_n=0, audio_capture=None, watch_reg=None, dump_at=None, hook_file=None):
     global _cpu_halted
@@ -451,19 +477,24 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
         _dump_region_name = _parts[1] if len(_parts) > 1 else 'iwram'
     _audio_buf = bytearray() if audio_capture else None
     _audio_synth_per_frame = 735
-    instr_per_scanline = max(50, int(gba_hz / 60.0) // 228)
-    _instr_per_frame = instr_per_scanline * 228
-    _max_inner_stalls = max(50, instr_per_scanline // 2)
+    _cycles_per_scanline = int(gba_hz / 60.0) // 228
+    _cycles_per_frame = _cycles_per_scanline * 228
+    _max_inner_stalls = max(50, _cycles_per_scanline // 4)
     __DELIVER_IRQ_BODY__
-    hook_manager = HookManager() if hook_file else None
-    if hook_file:
+    # Use module-level hook_manager (created by codegen and attached to memory)
+    hook_manager = globals().get('hook_manager')
+    if hook_file and not hook_manager:
+        print("Warning: hook_file provided but hook_manager not initialized", file=sys.stderr)
+    if hook_file and hook_manager:
         try:
             import importlib.util
             spec = importlib.util.spec_from_file_location("hook_script", hook_file)
             hook_module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(hook_module)
             if hasattr(hook_module, 'setup_hooks'):
-                hook_module.setup_hooks(hook_manager)
+                # Remove hook_manager from globals to avoid duplicate argument
+                _hook_globals = {k: v for k, v in globals().items() if k != 'hook_manager'}
+                hook_module.setup_hooks(hook_manager, **_hook_globals)
                 print(f"Hooks loaded from: {hook_file}")
         except Exception as e:
             print(f"Warning: Failed to load hooks from {hook_file}: {e}", file=sys.stderr)
@@ -479,14 +510,15 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
                 break
             _inner_stalls = 0
             _inner_ic_start = ic
-            while (ic - _inner_ic_start) < instr_per_scanline:
+            _cycles_this_scanline = 0
+            while _cycles_this_scanline < _cycles_per_scanline:
                 if _cpu_halted or getattr(_interp_cpu, '_halted', False) or ic >= mi:
                     break
                 pc = registers[15]
                 if _trace_file:
                     _cur_w = registers[_watch_reg_idx] if _watch_reg_idx is not None else None
                     if (trace_n == 0 or _trace_count < trace_n) and (_watch_reg_idx is None or _cur_w != _watch_reg_prev):
-                        _trace_file.write(f"PC=0x{pc:08X} R0={registers[0]:08X} R1={registers[1]:08X} R2={registers[2]:08X} R3={registers[3]:08X} R8={registers[8]:08X} R9={registers[9]:08X} R10={registers[10]:08X} R12={registers[12]:08X} LR={registers[14]:08X} SP={registers[13]:08X} mode={cpsr.get('mode', 0):#x} i={cpsr.get('i', 0)} t={cpsr.get('t', 0)}\n")
+                        _trace_file.write(f"PC=0x{pc:08X} R0={registers[0]:08X} R1={registers[1]:08X} R2={registers[2]:08X} R3={registers[3]:08X} R4={registers[4]:08X} R5={registers[5]:08X} R6={registers[6]:08X} R7={registers[7]:08X} R8={registers[8]:08X} R9={registers[9]:08X} R10={registers[10]:08X} R12={registers[12]:08X} LR={registers[14]:08X} SP={registers[13]:08X} mode={cpsr.get('mode', 0):#x} i={cpsr.get('i', 0)} t={cpsr.get('t', 0)}\n")
                         _trace_count += 1
                         _watch_reg_prev = _cur_w
                 if dump_at and not _dump_done and pc == _dump_target_pc:
@@ -502,40 +534,87 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
                 func = _dt.get(idx)
                 if func is None:
                     # PC not in dispatch table - could be IWRAM/EWRAM code or unknown ROM address
-                    # If PC is NOT in ROM range, execute one CPU step directly and continue
-                    # This prevents infinite fallback loops for IWRAM code
+                    # If PC is NOT in ROM range, check if it's a redirectable IWRAM/EWRAM alias
                     if not (0x08000000 <= pc < 0x0A000000):
-                        # Non-ROM address: batch execute via fallback interpreter
-                        _budget = instr_per_scanline - (ic - _inner_ic_start)
-                        if _budget <= 0:
-                            _budget = 1
-                        _steps = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc)
-                        _steps = max(1, _steps)
-                        ic += _steps
-                        if _has_timers:
-                            timers_instance.step(4 * _steps)
-                        if _irq_return_pc is not None:
-                            _rpc = registers[15]
-                            if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
+                        # Check if PC is in IWRAM/EWRAM range and has a redirectable alias
+                        _redirect_target = None
+                        if 0x03000000 <= pc < 0x03008000:  # IWRAM
+                            _alias = iwram_alias_redirect.get(pc)
+                            if _alias is not None:
+                                _redirect_target = _alias[0]  # ROM source address
+                        elif 0x02000000 <= pc < 0x02040000:  # EWRAM
+                            _alias = iwram_alias_redirect.get(pc)
+                            if _alias is not None:
+                                _redirect_target = _alias[0]  # ROM source address
+                        
+                        if _redirect_target is not None:
+                            # Redirect to ROM source and call generated function
+                            _rom_idx = (_redirect_target - 0x08000000) >> (1 if _t else 2)
+                            _rom_func = _dt.get(_rom_idx)
+                            if _rom_func is not None:
+                                _c = _rom_func(registers, cpsr)
+                                ic += 1
+                                _cycles_this_scanline += _c
+                                if _has_timers:
+                                    timers_instance.step(_c)
+                                # The redirect path must run the same per-instruction IRQ
+                                # detection as the ROM path below: a ROM that raises IE from
+                                # IWRAM (isr.gba writes IE there) would otherwise not have its
+                                # IRQ delivered until the next scanline boundary — one
+                                # instruction late for the flag read that follows it.
+                                if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
+                                    _deliver_irq()
+                                if _irq_return_pc is not None:
+                                    _rpc = registers[15]
+                                    if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
+                                        _deliver_irq()
+                            else:
+                                # Generated function not found: fall back to interpreter
+                                _budget = max(1, _cycles_per_scanline - _cycles_this_scanline)
+                                _steps, _step_cycles = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc, _irq_check=_deliver_irq)
+                                _steps = max(1, _steps)
+                                ic += _steps
+                                _cycles_this_scanline += _step_cycles
+                                if _has_timers:
+                                    timers_instance.step(_step_cycles)
+                                if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
+                                    _deliver_irq()
+                                if _irq_return_pc is not None:
+                                    _rpc = registers[15]
+                                    if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
+                                        _deliver_irq()
+                        else:
+                            # No redirectable alias: batch execute via fallback interpreter
+                            _budget = max(1, _cycles_per_scanline - _cycles_this_scanline)
+                            _steps, _step_cycles = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc, _irq_check=_deliver_irq)
+                            _steps = max(1, _steps)
+                            ic += _steps
+                            _cycles_this_scanline += _step_cycles
+                            if _has_timers:
+                                timers_instance.step(_step_cycles)
+                            if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
                                 _deliver_irq()
+                            if _irq_return_pc is not None:
+                                _rpc = registers[15]
+                                if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
+                                    _deliver_irq()
                     else:
                         # ROM address not in dispatch table - use fallback interpreter
-                        _budget = instr_per_scanline - (ic - _inner_ic_start)
-                        if _budget <= 0:
-                            _budget = 1
-                        _steps = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc)
+                        _budget = max(1, _cycles_per_scanline - _cycles_this_scanline)
+                        _steps, _step_cycles = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc, _irq_check=_deliver_irq)
                         _steps = max(1, _steps)
                         ic += _steps
+                        _cycles_this_scanline += _step_cycles
                         if _has_timers:
-                            timers_instance.step(4 * _steps)
+                            timers_instance.step(_step_cycles)
                         if _irq_return_pc is not None and (registers[15] == _irq_return_pc or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFF) or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFC)):
                             break
                 else:
-                    func(registers, cpsr); ic += 1
+                    _c = func(registers, cpsr); ic += 1; _cycles_this_scanline += _c
                     if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
                         _deliver_irq()
                     if _has_timers:
-                        timers_instance.step(4)
+                        timers_instance.step(_c)
                     if registers[15] == pc:
                         _inner_stalls += 1
                         if _inner_stalls > _max_inner_stalls:
@@ -551,7 +630,7 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
             _deliver_irq()
             ppu_instance.recapture_window_snapshot()
             if _has_timers:
-                timers_instance.step(960)
+                timers_instance.step(max(0, _cycles_per_scanline - _cycles_this_scanline))
             if serial_instance is not None:
                 serial_instance.step()
             ppu_instance.fire_hblank_irq()
@@ -562,6 +641,12 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
         fc += 1
         if hook_manager and hook_manager.has_hooks():
             hook_manager.notify_frame(fc)
+    if ic >= mi and (frame_limit is None or fc < frame_limit):
+        # The instruction cap ended the run before the requested frame. The screenshot is
+        # a partial state, not a full frame -- a per-ROM max_instrs once made vram-mirror
+        # PASS by stopping inside the window where the image happened to match.
+        print(f"WARNING: instruction cap reached after {fc} frame(s) "
+              f"(max_instrs={mi}); capture may be a partial frame", file=sys.stderr)
     if screenshot_path:
         import pygame
         surf = ppu_instance.get_surface()
@@ -579,8 +664,25 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
 
 def run_with_pygame(headless=False, frame_limit=None, screenshot_path=None, scale=1, dump_memory=None, dump_region=None, load_state=None, save_state=None, hook_file=None, pc_trace=None, trace_n=0, max_instrs=10000000, watch_reg=None, dump_at=None):
     global _cpu_halted
-    # Initialize HookManager if hook file provided
-    hook_manager = HookManager() if hook_file else None
+    # Use module-level hook_manager (created by codegen and attached to memory)
+    hook_manager = globals().get('hook_manager')
+    if hook_file and not hook_manager:
+        print("Warning: hook_file provided but hook_manager not initialized", file=sys.stderr)
+    if hook_file and hook_manager:
+        # Load and execute hook script
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("hook_script", hook_file)
+            hook_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(hook_module)
+            # Call setup_hooks if it exists
+            if hasattr(hook_module, 'setup_hooks'):
+                # Remove hook_manager from globals to avoid duplicate argument
+                _hook_globals = {k: v for k, v in globals().items() if k != 'hook_manager'}
+                hook_module.setup_hooks(hook_manager, **_hook_globals)
+                print(f"Hooks loaded from: {hook_file}")
+        except Exception as e:
+            print(f"Warning: Failed to load hooks from {hook_file}: {e}", file=sys.stderr)
     trace_file = None
     if pc_trace:
         trace_file = open(pc_trace, "w")
@@ -599,19 +701,6 @@ def run_with_pygame(headless=False, frame_limit=None, screenshot_path=None, scal
         _parts = dump_at.split(':')
         _dump_target_pc = int(_parts[0], 0)
         _dump_region_name = _parts[1] if len(_parts) > 1 else 'iwram'
-    if hook_file:
-        # Load and execute hook script
-        try:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("hook_script", hook_file)
-            hook_module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(hook_module)
-            # Call setup_hooks if it exists
-            if hasattr(hook_module, 'setup_hooks'):
-                hook_module.setup_hooks(hook_manager)
-                print(f"Hooks loaded from: {hook_file}")
-        except Exception as e:
-            print(f"Warning: Failed to load hooks from {hook_file}: {e}", file=sys.stderr)
     _irq_return_pc = None
     _pending_irq_bits = 0
     _irq_saved_r0 = 0
@@ -647,9 +736,8 @@ def run_with_pygame(headless=False, frame_limit=None, screenshot_path=None, scal
                             print(f"Warning: Failed to load state from {load_path}", file=sys.stderr)
         # Execute instructions for this frame, stepping PPU scanlines
         # Each scanline: run a batch of instructions, then advance VCount + fire HBlank DMA
-        target_cycles_per_frame = int(gba_hz / 60.0)
-        instr_per_scanline = max(50, target_cycles_per_frame // 228)
-        max_inner_stalls = max(50, instr_per_scanline // 2)
+        _cycles_per_scanline = int(gba_hz / 60.0) // 228
+        max_inner_stalls = max(50, _cycles_per_scanline // 4)
         _dt_arm = dispatch_table_arm
         _dt_thumb = dispatch_table_thumb
         _has_timers = timers_instance is not None
@@ -658,7 +746,8 @@ def run_with_pygame(headless=False, frame_limit=None, screenshot_path=None, scal
                 break
             inner_loop_stalls = 0
             _inner_ic_start = ic
-            while (ic - _inner_ic_start) < instr_per_scanline:
+            _cycles_this_scanline = 0
+            while _cycles_this_scanline < _cycles_per_scanline:
                 if _cpu_halted or ic >= mi:
                     break
                 pc = registers[15]
@@ -671,37 +760,85 @@ def run_with_pygame(headless=False, frame_limit=None, screenshot_path=None, scal
                     # If PC is NOT in ROM range, execute one CPU step directly and continue
                     # This prevents infinite fallback loops for IWRAM code
                     if not (0x08000000 <= pc < 0x0A000000):
-                        # Non-ROM address: batch execute via fallback interpreter
-                        _budget = instr_per_scanline - (ic - _inner_ic_start)
-                        if _budget <= 0:
-                            _budget = 1
-                        _steps = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc)
-                        _steps = max(1, _steps)
-                        ic += _steps
-                        if _has_timers:
-                            timers_instance.step(4 * _steps)
-                        if _irq_return_pc is not None:
-                            _rpc = registers[15]
-                            if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
+                        # Check if PC is in IWRAM/EWRAM range and has a redirectable alias
+                        _redirect_target = None
+                        if 0x03000000 <= pc < 0x03008000:  # IWRAM
+                            _alias = iwram_alias_redirect.get(pc)
+                            if _alias is not None:
+                                _redirect_target = _alias[0]  # ROM source address
+                        elif 0x02000000 <= pc < 0x02040000:  # EWRAM
+                            _alias = iwram_alias_redirect.get(pc)
+                            if _alias is not None:
+                                _redirect_target = _alias[0]  # ROM source address
+                        
+                        if _redirect_target is not None:
+                            # Redirect to ROM source and call generated function
+                            _rom_idx = (_redirect_target - 0x08000000) >> (1 if _t else 2)
+                            _rom_func = _dt.get(_rom_idx)
+                            if _rom_func is not None:
+                                _c = _rom_func(registers, cpsr)
+                                ic += 1
+                                _cycles_this_scanline += _c
+                                if _has_timers:
+                                    timers_instance.step(_c)
+                                # The redirect path must run the same per-instruction IRQ
+                                # detection as the ROM path below: a ROM that raises IE from
+                                # IWRAM (isr.gba writes IE there) would otherwise not have its
+                                # IRQ delivered until the next scanline boundary — one
+                                # instruction late for the flag read that follows it.
+                                if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
+                                    _deliver_irq()
+                                if _irq_return_pc is not None:
+                                    _rpc = registers[15]
+                                    if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
+                                        _deliver_irq()
+                            else:
+                                # Generated function not found: fall back to interpreter
+                                _budget = max(1, _cycles_per_scanline - _cycles_this_scanline)
+                                _steps, _step_cycles = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc, _irq_check=_deliver_irq)
+                                _steps = max(1, _steps)
+                                ic += _steps
+                                _cycles_this_scanline += _step_cycles
+                                if _has_timers:
+                                    timers_instance.step(_step_cycles)
+                                if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
+                                    _deliver_irq()
+                                if _irq_return_pc is not None:
+                                    _rpc = registers[15]
+                                    if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
+                                        _deliver_irq()
+                        else:
+                            # No redirectable alias: batch execute via fallback interpreter
+                            _budget = max(1, _cycles_per_scanline - _cycles_this_scanline)
+                            _steps, _step_cycles = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc, _irq_check=_deliver_irq)
+                            _steps = max(1, _steps)
+                            ic += _steps
+                            _cycles_this_scanline += _step_cycles
+                            if _has_timers:
+                                timers_instance.step(_step_cycles)
+                            if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
                                 _deliver_irq()
+                            if _irq_return_pc is not None:
+                                _rpc = registers[15]
+                                if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
+                                    _deliver_irq()
                     else:
                         # ROM address not in dispatch table - use fallback interpreter
-                        _budget = instr_per_scanline - (ic - _inner_ic_start)
-                        if _budget <= 0:
-                            _budget = 1
-                        _steps = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc)
+                        _budget = max(1, _cycles_per_scanline - _cycles_this_scanline)
+                        _steps, _step_cycles = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc, _irq_check=_deliver_irq)
                         _steps = max(1, _steps)
                         ic += _steps
+                        _cycles_this_scanline += _step_cycles
                         if _has_timers:
-                            timers_instance.step(4 * _steps)
+                            timers_instance.step(_step_cycles)
                         if _irq_return_pc is not None and (registers[15] == _irq_return_pc or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFF) or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFC)):
                             break
                     continue
-                func(registers, cpsr); ic += 1
+                _c = func(registers, cpsr); ic += 1; _cycles_this_scanline += _c
                 if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
                     _deliver_irq()
                 if _has_timers:
-                    timers_instance.step(4)
+                    timers_instance.step(_c)
                 _cur_w = registers[_watch_reg_idx] if _watch_reg_idx is not None else None
                 if pc_trace and trace_file and (_watch_reg_idx is None or _cur_w != _watch_reg_prev):
                     trace_file.write(f"{ic:08d} PC=0x{registers[15]:08X} R0={registers[0]:08X} R1={registers[1]:08X} R2={registers[2]:08X} R3={registers[3]:08X} R14={registers[14]:08X}\n")
@@ -735,7 +872,7 @@ def run_with_pygame(headless=False, frame_limit=None, screenshot_path=None, scal
             _deliver_irq()
             ppu_instance.recapture_window_snapshot()
             if _has_timers:
-                timers_instance.step(960)
+                timers_instance.step(max(0, _cycles_per_scanline - _cycles_this_scanline))
             if serial_instance is not None:
                 serial_instance.step()
             ppu_instance.fire_hblank_irq()
@@ -752,6 +889,11 @@ def run_with_pygame(headless=False, frame_limit=None, screenshot_path=None, scal
         if hook_manager and hook_manager.has_hooks():
             hook_manager.notify_frame(fc)
         if frame_limit and fc >= frame_limit: break
+    if ic >= mi and (frame_limit is None or fc < frame_limit):
+        # See the same warning in run_transpiled: a cap that ends the run early makes the
+        # capture a partial state, which can read as a PASS that the ROM does not deserve.
+        print(f"WARNING: instruction cap reached after {fc} frame(s) "
+              f"(max_instrs={mi}); capture may be a partial frame", file=sys.stderr)
     if screenshot_path:
         pygame.image.save(screen, screenshot_path)
         print(f"Screenshot: {screenshot_path}")
@@ -869,10 +1011,7 @@ if __name__ == "__main__":
         print(f"Profile stats written to: {args.profile}", flush=True)
     print(f"{frames} frames")
     # Report swallowed PPU exceptions if any
-    try:
-        from gba_runtime import ppu as _ppu_module
-        if hasattr(_ppu_module, '_SWALLOWED_COUNT') and _ppu_module._SWALLOWED_COUNT > 0:
-            print(f"PPU: {_ppu_module._SWALLOWED_COUNT} exceptions swallowed during rendering", flush=True)
-    except ImportError:
-        pass
+    # _SWALLOWED_COUNT is a module-level variable in the embedded ppu.py
+    if '_SWALLOWED_COUNT' in globals() and _SWALLOWED_COUNT > 0:
+        print(f"PPU: {_SWALLOWED_COUNT} exceptions swallowed during rendering", flush=True)
     import os; os._exit(0)

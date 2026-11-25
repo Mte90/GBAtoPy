@@ -52,6 +52,10 @@ enum Commands {
         no_dma: bool,
         #[arg(long, default_value = "false")]
         no_numba: bool,
+        #[arg(long, default_value = "false")]
+        enable_mode2_progressive_dma: bool,
+        #[arg(long, default_value = "false")]
+        enable_irq_latency: bool,
         #[arg(long, default_value = "2000000")]
         max_output_lines: u64,
     },
@@ -119,14 +123,25 @@ fn main() {
             no_timers,
             no_dma,
             no_numba,
+            enable_mode2_progressive_dma,
+            enable_irq_latency,
             max_output_lines,
         } => {
+            // F424: Set environment variable before running pipeline
+            // This flag will be inherited by any Python execution
+            if enable_mode2_progressive_dma {
+                std::env::set_var("GBATOPY_MODE2_PROGRESSIVE_DMA", "1");
+            }
+            if enable_irq_latency {
+                std::env::set_var("GBATOPY_ENABLE_IRQ_LATENCY", "1");
+            }
             let feature_flags = Some(pipeline_cmd::FeatureFlags {
                 audio: !no_audio,
                 irq: !no_irq,
                 timers: !no_timers,
                 dma: !no_dma,
                 numba: !no_numba,
+                irq_latency: false, // opt-in only via CLI flag, not via FeatureFlags
             });
             if let Err(e) = pipeline_cmd::run_pipeline(
                 rom.to_str().unwrap_or(""),
@@ -134,6 +149,7 @@ fn main() {
                 feature_flags,
                 minify,
                 minify_aggressive,
+                enable_irq_latency,
                 max_output_lines,
             ) {
                 eprintln!("Error: {}", e);

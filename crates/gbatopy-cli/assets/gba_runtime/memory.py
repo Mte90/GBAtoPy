@@ -1,3 +1,4 @@
+import sys
 import array as _array
 from typing import Callable, Optional
 
@@ -133,6 +134,10 @@ class Memory:
 
     def attach_interrupts(self, irq):
         self._interrupts = irq
+
+    def attach_hook_manager(self, hook_manager):
+        """Attach HookManager for debug hooks."""
+        self._hook_manager = hook_manager
 
     def register_mmio_write(self, offset: int, handler: Callable[[int, int], None]):
         if 0 <= offset < MemoryMap.IO_SIZE:
@@ -297,11 +302,12 @@ class Memory:
         if timer_idx < 0 or timer_idx > 3:
             return
         if reg_offset == 0:
-            # CNT_L: 16-bit, both counter and reload value
+            # CNT_L: sets the RELOAD only. GBATEK: the live counter is loaded
+            # from the reload at the disable->enable edge, which set_control
+            # already implements (timers.py:86-87). Setting the live count here
+            # made a read of TMxD between a CNT_L write and the enable return
+            # the reload — hardware returns the stale/previous counter.
             self._timers.set_reload(timer_idx, value & 0xFFFF)
-            # If timer not started, also set initial count
-            if not self._timers.channels[timer_idx].enabled:
-                self._timers.set_timer(timer_idx, value & 0xFFFF)
         elif reg_offset == 2:
             # CNT_H: 16-bit control register
             self._timers.set_control(timer_idx, value & 0xFFFF)
@@ -409,9 +415,46 @@ class Memory:
             return -1
 
         offset = (addr - MemoryMap.ROM_START) % self.rom_mirror_size
-        if offset >= self.rom_size:
+        if offset >= self.rom_mirror_size:
             return -1
         return offset
+
+    def _rom_padded(self, rom_addr: int, n: int) -> int:
+        """Read n little-endian bytes at rom_addr, zero past the file (F510).
+
+        mGBA maps the ROM into a power-of-two zero-filled buffer: [0,
+        rom_size) is file data, [rom_size, rom_mirror_size) is unprogrammed
+        space reading 0x00. Our old bounds fell to the stateful open-bus
+        (0x84/0xEA patterns) — measured on 128kb-boundary, whose table rows
+        past the 88KB file diverged from the golden.
+        """
+        val = 0
+        for i in range(n):
+            b = self.rom[rom_addr + i] if rom_addr + i < self.rom_size else 0
+            val |= b << (8 * i)
+        return val
+
+    def _vram_offset(self, addr: int) -> int:
+        """In-range VRAM offset for an address in 0x06000000-0x06FFFFFF.
+
+        mGBA memory.c LOAD_VRAM/STORE_VRAM mask addresses past the 96 KB of VRAM with
+        & 0x17FFC, so 0x06018000 aliases VRAM 0x10000 (the old `offset -= 0x18000`
+        aliased it to VRAM 0). The hw-test ROM vram-mirror asserts this directly:
+        it writes 0x06018000 and reads the value back at 0x06010000.
+        """
+        offset = addr & 0x0001FFFF
+        if offset < MemoryMap.VRAM_SIZE:
+            return offset
+        # mGBA also rejects 0x18000-0x1BFFF in the bitmap modes: LOAD_VRAM/STORE_VRAM log
+        # "Bad VRAM" and read 0 / discard the write. Return -1 so the caller can do that.
+        if (offset & 0x0001C000) == 0x00018000 and (self.io[0x00] & 0x07) >= 3:
+            return -1
+        # mGBA masks by access width: the 8-bit path uses & 0x17FFF
+        # (memory.c:688) and only the 32-bit macros use & 0x17FFC (memory.c:413,783).
+        # Masking a *byte* offset with 0x17FFC clears bits 0-1 and aliases each
+        # 4-byte group to one byte — that made vram-mirror's CRC wrong. Aligned
+        # 16/32-bit accesses already have bits 0-1 clear, so 0x17FFF is right for all.
+        return offset & 0x00017FFF
 
     def _map_address(self, addr: int) -> int:
         # GBA memory map: BIOS (0x0000-0x3FFF) is read-only; writes ignored.
@@ -433,10 +476,10 @@ class Memory:
             return (addr & 0x000003FF) | 0x05000000
 
         if 0x06000000 <= addr <= 0x06FFFFFF:
-            offset = addr & 0x0001FFFF
-            if offset >= MemoryMap.VRAM_SIZE:
-                offset -= MemoryMap.VRAM_SIZE
-            return offset | 0x06000000
+            off = self._vram_offset(addr)
+            # -1 is a bitmap-mode bad access; leave it un-mapped so the VRAM sites,
+            # which know read-vs-write, can return 0 / discard.
+            return addr if off < 0 else (off | 0x06000000)
 
         if 0x07000000 <= addr <= 0x07FFFFFF:
             return (addr & 0x000003FF) | 0x07000000
@@ -447,6 +490,12 @@ class Memory:
         addr &= 0xFFFFFFFF
         addr = self._map_address(addr)
         page = addr >> 24
+
+        # Check read hooks BEFORE reading
+        if hasattr(self, '_hook_manager') and self._hook_manager:
+            _hook_value = self._hook_manager.check_read_hook(addr)
+            if _hook_value is not None:
+                return _hook_value
 
         # Page-table dispatch - order by data-read frequency
         if page == 0x04:  # IO (hottest - VBlank/VCOUNT polling loops)
@@ -461,8 +510,10 @@ class Memory:
 
         if 0x08 <= page <= 0x0D:  # ROM (lookup tables, tile data)
             rom_addr = self._get_rom_addr(addr)
-            if rom_addr >= 0 and self.rom:
-                value = self.rom[rom_addr]
+            if rom_addr >= 0:
+                # F510: [rom_size, rom_mirror_size) is unprogrammed flash reading
+                # 0x00 (mGBA's zero-filled power-of-two buffer), not open-bus.
+                value = self.rom[rom_addr] if rom_addr < self.rom_size else 0
                 self.open_bus = value
                 return value
 
@@ -479,7 +530,10 @@ class Memory:
             return value
 
         if page == 0x06:  # VRAM
-            offset = addr - MemoryMap.VRAM_START
+            offset = self._vram_offset(addr)
+            if offset < 0:  # bitmap-mode bad access
+                self.open_bus = 0
+                return 0
             value = self.vram[offset]
             self.open_bus = value
             return value
@@ -512,7 +566,8 @@ class Memory:
             # Fall through to ROM mirror
             rom_addr = self._get_rom_addr(addr)
             if rom_addr >= 0 and self.rom:
-                value = self.rom[rom_addr]
+                # F510: mirror-window padding reads 0x00 (see _rom_padded).
+                value = self.rom[rom_addr] if rom_addr < self.rom_size else 0
                 self.open_bus = value
                 return value
 
@@ -537,7 +592,10 @@ class Memory:
         if page == 0x05:  # Palette
             return self.palette, addr - MemoryMap.PALETTE_START
         if page == 0x06:  # VRAM
-            return self.vram, addr - MemoryMap.VRAM_START
+            off = self._vram_offset(addr)
+            if off < 0:  # bitmap-mode bad access
+                return None, 0
+            return self.vram, off
         if page == 0x07:  # OAM
             return self.oam, addr - MemoryMap.OAM_START
         if page == 0x0E:  # SRAM
@@ -603,8 +661,9 @@ class Memory:
         # ROM — instruction fetches and lookup tables
         if 0x08 <= page <= 0x0D:
             rom_addr = self._get_rom_addr(addr)
-            if 0 <= rom_addr < self.rom_size and rom_addr + 2 <= self.rom_size:
-                return self.rom[rom_addr] | (self.rom[rom_addr + 1] << 8)
+            if 0 <= rom_addr < self.rom_mirror_size and rom_addr + 2 <= self.rom_mirror_size:
+                # F510: zero-padding past the file within the mirror region.
+                return self._rom_padded(rom_addr, 2)
             # fall through to fallback
 
         # IWRAM — stack variables
@@ -619,9 +678,9 @@ class Memory:
 
         # VRAM — tile/pixel data
         if page == 0x06:
-            offset = addr & 0x0001FFFF
-            if offset >= MemoryMap.VRAM_SIZE:
-                offset -= MemoryMap.VRAM_SIZE
+            offset = self._vram_offset(addr)
+            if offset < 0:  # bitmap-mode bad access
+                return 0
             return self.vram[offset] | (self.vram[offset + 1] << 8)
 
         # Palette RAM
@@ -691,9 +750,9 @@ class Memory:
         # ROM — instruction fetches and lookup tables
         if 0x08 <= page <= 0x0D:
             rom_addr = self._get_rom_addr(addr)
-            if 0 <= rom_addr < self.rom_size and rom_addr + 4 <= self.rom_size:
-                return (self.rom[rom_addr] | (self.rom[rom_addr + 1] << 8) |
-                        (self.rom[rom_addr + 2] << 16) | (self.rom[rom_addr + 3] << 24))
+            if 0 <= rom_addr < self.rom_mirror_size and rom_addr + 4 <= self.rom_mirror_size:
+                # F510: zero-padding past the file within the mirror region.
+                return self._rom_padded(rom_addr, 4)
             # fall through to fallback
 
         # IWRAM — stack variables
@@ -714,9 +773,9 @@ class Memory:
 
         # VRAM — tile/pixel data
         if page == 0x06:
-            offset = addr & 0x0001FFFF
-            if offset >= MemoryMap.VRAM_SIZE:
-                offset -= MemoryMap.VRAM_SIZE
+            offset = self._vram_offset(addr)
+            if offset < 0:  # bitmap-mode bad access
+                return 0
             if offset + 4 <= len(self.vram):
                 return (self.vram[offset] | (self.vram[offset + 1] << 8) |
                         (self.vram[offset + 2] << 16) | (self.vram[offset + 3] << 24))
@@ -769,6 +828,10 @@ class Memory:
         if not (0x04000000 <= addr <= 0x07FFFFFF):
             addr = self._map_address(addr)
 
+        # Check write hooks BEFORE writing
+        if hasattr(self, '_hook_manager') and self._hook_manager:
+            self._hook_manager.check_write_hook(addr, value)
+
         if MemoryMap.BIOS_START <= addr <= MemoryMap.BIOS_END:
             return
 
@@ -802,8 +865,11 @@ class Memory:
             self.open_bus = value
             return
 
-        if MemoryMap.VRAM_START <= addr <= MemoryMap.VRAM_END:
-            offset = addr - MemoryMap.VRAM_START
+        if MemoryMap.VRAM_START <= addr <= 0x06FFFFFF:
+            offset = self._vram_offset(addr)
+            if offset < 0:  # bitmap-mode bad access: write discarded
+                self.open_bus = value
+                return
             self.vram[offset] = value
             self.open_bus = value
             return
@@ -896,6 +962,32 @@ class Memory:
         while _ms < self.rom_size:
             _ms <<= 1
         self.rom_mirror_size = max(_ms, 1)
+        self._warn_unsupported_save_chip(data)
+
+    # Cartridge save type, from the header byte at ROM offset 0x1A4 (the same field
+    # mGBA reads in interface.h:53-58). We model SRAM only.
+    _SAVE_CHIPS = {0: "SRAM", 1: "EEPROM", 2: "Flash 64K", 3: "Flash 128K"}
+
+    def _warn_unsupported_save_chip(self, data):
+        """Report a save chip we do not implement instead of silently substituting SRAM.
+
+        0x0E000000-0x0E007FFF is served from `self.sram`, so an EEPROM/Flash ROM's
+        reads and writes succeed and look correct while the protocol it actually
+        needs (command/ID modes, sector erase, the address-line handshake) is absent.
+        A game would corrupt its save. Report the chip once; do not crash a ROM that
+        currently renders correctly.
+        """
+        if len(data) < 0x1A5:
+            return
+        chip_id = data[0x1A4]
+        chip = self._SAVE_CHIPS.get(chip_id)
+        if chip is None or chip == "SRAM":
+            return
+        sys.stderr.write(
+            f"WARNING: save chip {chip} is not implemented (header 0x080001A4=0x{chip_id:02X}); "
+            f"0x0E000000-0x0E007FFF is served as SRAM, so save-protocol behaviour is wrong\n"
+        )
+        sys.stderr.flush()
 
     def get_io_register(self, offset: int) -> int:
         if 0 <= offset < MemoryMap.IO_SIZE:

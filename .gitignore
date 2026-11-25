@@ -27,6 +27,13 @@ __pycache__/
 # Temporary files
 *.log
 
+# Lock files
+*.lock
+
+# Transpiled Python output (NEVER commit these)
+/tmp/*.py
+/*.py
+
 # Tool-specific directories
 .cortexkit/
 .config/tarpaulin.toml
@@ -40,3 +47,6 @@ mgba/
 # CI fixtures exception (unignore ci-fixtures)
 !ci-fixtures/
 !ci-fixtures/**
+
+./docs/lanes
+./docs/WORKPLAN*

@@ -901,29 +901,29 @@ class CPU:
         elif num == 0x18:  # Diff16bitUnFilter
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_diff_unfilter(self.registers[0], self.registers[1], is_16bit=True)
-        elif num == 0x19:  # SoundDriverInit
+        elif num == 0x19:  # SoundBias
+            if hasattr(self, 'bios') and self.bios is not None:
+                self.bios.swi_sound_bias(self.registers[0], self.registers[1])
+        elif num == 0x1A:  # SoundDriverInit
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_driver_init(self.registers[0])
-        elif num == 0x1A:  # SoundDriverMode
+        elif num == 0x1B:  # SoundDriverMode
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_driver_mode(self.registers[0])
-        elif num == 0x1B:  # SoundDriverMain
+        elif num == 0x1C:  # SoundDriverMain
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_driver_main()
-        elif num == 0x1C:  # SoundDriverVSync
+        elif num == 0x1D:  # SoundDriverVSync
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_driver_vsync()
-        elif num == 0x1D:  # SoundChannelClear
+        elif num == 0x1E:  # SoundChannelClear
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_channel_clear()
-        elif num == 0x1E:  # MidiKey2Freq
+        elif num == 0x1F:  # MidiKey2Freq
             if hasattr(self, 'bios') and self.bios is not None:
                 self.registers[0] = self.bios.swi_midi_key_to_freq(
                     self.registers[0], self.registers[1]
                 )
-        elif num == 0x1F:  # SoundVariableSet
-            if hasattr(self, 'bios') and self.bios is not None:
-                self.bios.swi_sound_variable_set(self.registers[0], self.registers[1])
         elif num == 0x28:  # SoundDriverVSyncOff
             if hasattr(self, 'bios') and self.bios is not None:
                 self.bios.swi_sound_driver_vsync_off()
@@ -1000,9 +1000,56 @@ class CPU:
             self.registers[self.PC] = (self.registers[self.PC] + (offset << 1)) & 0xFFFFFFFF
             return True
 
-        # BL/BLX (high word)
-        if (opcode & 0xF000) == 0xF000:
-            return True  # Simplified: just return
+        # BL/BLX (high word) - 32-bit branch with link
+        # High halfword: 0xF000-0xF7FF (bits 15:11 = 11110, bit 11 = 0)
+        if (opcode & 0xF800) == 0xF000:
+            # Fetch low halfword
+            low = self.memory.read_u16(self.registers[self.PC] & 0xFFFFFFFE)
+            # Advance PC past low halfword
+            self.registers[self.PC] = (self.registers[self.PC] + 2) & 0xFFFFFFFF
+            
+            # Extract offset components
+            offset_high = opcode & 0x7FF  # bits 10:0 from high halfword
+            offset_low = low & 0x7FF      # bits 10:0 from low halfword
+            
+            # Combine: offset = (offset_high << 12) | (offset_low << 1)
+            offset = (offset_high << 12) | (offset_low << 1)
+            
+            # Sign-extend from bit 22 (the S bit)
+            # In Python, we need to handle this carefully for 32-bit arithmetic
+            if offset & (1 << 22):
+                # Negative: set bits 31:23 to 1 (matching Rust: !0u32 << 23 = 0xFF800000)
+                offset = offset | 0xFF800000
+            else:
+                # Positive: ensure bits 31:23 are 0
+                offset = offset & 0x7FFFFF
+            
+            # Set LR = return address (PC after this 4-byte instruction)
+            self.registers[14] = self.registers[self.PC]
+            
+            # Calculate target = PC + signed_offset
+            # PC is already at instruction_address + 4
+            target = (self.registers[self.PC] + offset) & 0xFFFFFFFF
+            
+            # Determine BL vs BLX from bit 12 of low halfword
+            is_blx = not ((low >> 12) & 1)
+            
+            if is_blx:
+                # BLX: clear bit 0 of target, exit Thumb mode
+                self.registers[self.PC] = target & 0xFFFFFFFC
+                self.thumb_mode = False
+            else:
+                # BL: stay in Thumb mode
+                self.registers[self.PC] = target
+            
+            return True
+
+        # BL/BLX low halfword - already consumed by the high halfword handler above
+        # Low halfword: 0xF800-0xFFFF (bits 15:11 = 11111)
+        if (opcode & 0xF800) == 0xF800:
+            # This should only happen if the low halfword is fetched standalone
+            # which shouldn't occur in normal execution. Return True to skip it.
+            return True
 
         # MOV immediate
         if (opcode & 0xF800) == 0x2000:

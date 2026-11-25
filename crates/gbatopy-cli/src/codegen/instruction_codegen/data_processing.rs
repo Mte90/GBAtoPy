@@ -174,8 +174,17 @@ fn resolve_pc_operands(
     inst: &DecodedInstruction,
     base_opcode: &str,
 ) -> Vec<Operand> {
+    // Thumb format 12 (ADR) carries an immediate and masks the PC to a word
+    // boundary; format 5 (high-register ADD/SUB, e.g. `add rX, pc`) reads the PC
+    // unmasked. mGBA implements this split: `ADD4` uses gprs[ARM_PC] unmasked
+    // (mgba/src/arm/isa-thumb.c:251-255), format 12 masks (`:274`).
+    let adr_form = ops.iter().any(|op| matches!(op, Operand::Immediate(_)));
     let pc_val = if inst.mode == gbatopy_disasm::ArmMode::Thumb {
-        (inst.address + 4) & !3
+        if adr_form {
+            (inst.address + 4) & !3
+        } else {
+            inst.address + 4
+        }
     } else {
         inst.address + ARM_PC_OFFSET
     };
@@ -615,7 +624,7 @@ fn generate_logic(ops: &[Operand], op: &str, sets_flags: bool, mode: ArmMode) ->
 fn shift_carry_code(op: &str, src_expr: &str, shift_operand: &Operand) -> String {
     match shift_operand {
         Operand::Immediate(amt) => {
-            let amt = *amt as u32;
+            let amt = *amt;
             match (op, amt) {
                 ("LSL", 0) => String::new(),
                 ("LSL", n) if n < 32 => format!("cpsr['c'] = ({} >> (32 - {})) & 1", src_expr, n),

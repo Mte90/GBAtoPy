@@ -323,7 +323,7 @@ mod tests {
     fn test_error_conversion_from_format() {
         // Test formatted error conversion
         let msg = "Pipeline failed: some error";
-        let err: Box<dyn std::error::Error> = format!("{}", msg).into();
+        let err: Box<dyn std::error::Error> = msg.to_string().into();
         assert_eq!(err.to_string(), msg);
     }
 

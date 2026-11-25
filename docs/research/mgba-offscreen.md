@@ -1,274 +1,366 @@
-# mGBA Headless Screenshot Setup
+# mGBA headless screenshot generation: offscreen driver, golden pipeline, validation
 
-Research notes for the GBAtoPy golden-screenshot pipeline (T3.1, 2026-11-16).
-Every claim carries a `file:line` from this repository or a stated source; inferences are
-marked as such.
+Research doc for GBAtoPy T3.1. Answers: (1) the correct mGBA headless setup and
+why `SDL_VIDEODRIVER=offscreen` works while `dummy` and `xvfb-run` produce
+broken goldens, (2) the exact golden-generation command used by the project,
+(3) how a golden PNG is validated, and (4) what goes wrong with `xvfb-run`.
+Every claim cites `file:line` in this repo.
 
 ---
 
 ## 1. Correct mGBA headless setup
 
-### 1.1 The canonical environment
+### 1.1 The three required environment variables
 
-Three variables, plus the two GBAtoPy screenshot variables:
+The canonical setup (project rule 15, `AGENTS.md:120`; `RUNBOOK.md:136-139`):
 
-```sh
+```bash
 export SDL_VIDEODRIVER=offscreen
 export SDL_AUDIODRIVER=dummy
 export LD_LIBRARY_PATH="$PROJECT_ROOT/mgba/build:$PROJECT_ROOT/mgba/build/sdl:$LD_LIBRARY_PATH"
-GBATOPY_SCREENSHOT_PATH=/tmp/golden GBATOPY_TARGET_FRAME=60 \
-  ./mgba/build/sdl/mgba -S scripts/screenshot/screenshot.lua <rom>.gba
 ```
 
-Citations (all four project entry points use the identical env set):
-- `AGENTS.md:120` (rule 15) — the canonical statement: "`SDL_VIDEODRIVER=offscreen` +
-  `SDL_AUDIODRIVER=dummy` + `LD_LIBRARY_PATH=\"$PROJECT_ROOT/mgba/build:$PROJECT_ROOT/mgba/build/sdl:...`".
-- `scripts/generate_goldens.py:42-44` — `env["SDL_VIDEODRIVER"] = "offscreen"`,
-  `env["SDL_AUDIODRIVER"] = "dummy"`,
-  `env["LD_LIBRARY_PATH"] = f"{PROJECT_ROOT}/mgba/build:{PROJECT_ROOT}/mgba/build/sdl:..."`.
-- `scripts/verify/verify_rom.sh:118-121` — same three exports immediately before the mGBA call.
-- `scripts/generate_mgba_goldens.sh:95-97` and again per-capture at `:194-197`.
+- `SDL_VIDEODRIVER=offscreen` — selects SDL's offscreen video driver, which
+  allocates a real window/texture surface in system memory with no display
+  attached. mGBA's PPU renders the framebuffer into that surface; the
+  screenshot callback reads it back (§1.2, §2.3).
+- `SDL_AUDIODRIVER=dummy` — disables audio (no sound card on a headless
+  server). `RUNBOOK.md:141` notes ALSA errors are harmless if this is
+  missing; the setting keeps stderr clean.
+- `LD_LIBRARY_PATH` — the mGBA binary links against SDL libraries under
+  `mgba/build/` and `mgba/build/sdl/`; without this the loader cannot find
+  `libSDL2` and mGBA fails to start.
 
-### 1.2 How the capture works
+Both golden generators set exactly these:
+- `scripts/generate_goldens.py:37-41` (inside `capture_golden`):
+  `env["GBATOPY_SCREENSHOT_PATH"]`, `env["GBATOPY_TARGET_FRAME"]`,
+  `env["SDL_VIDEODRIVER"] = "offscreen"`, `env["SDL_AUDIODRIVER"] = "dummy"`,
+  and the `LD_LIBRARY_PATH` prepend.
+- `scripts/verify/verify_rom.sh:118-120` (before the mGBA invocation at :121).
 
-The mGBA binary is driven headlessly via a Lua script:
+### 1.2 The mGBA binary
 
-- `scripts/screenshot/screenshot.lua:10-11` — reads `GBATOPY_SCREENSHOT_PATH` (output path,
-  no extension; default `/tmp/golden`) and `GBATOPY_TARGET_FRAME` (default 60).
-- `scripts/screenshot/screenshot.lua:13-20` — registers a `frame` callback; when
-  `emu:currentFrame() >= target_frame` it calls `emu:screenshot(name .. ".png")` and
-  `os.exit(0)`. So the PNG is produced by mGBA itself, in-process, after the target frame has
-  been rendered.
-- Invocation: `mgba -S <lua> <rom>` — `scripts/generate_goldens.py:47-53`,
-  `scripts/verify/verify_rom.sh:121`, `scripts/generate_mgba_goldens.sh:200`.
-- Output naming: `golden_{rom_base}_frame_{frame}.png` under `test-reports/goldens/`
-  (`scripts/generate_goldens.py:33-34`; `run_tests.py` lookup candidates at
-  `scripts/run_tests.py:233-238`).
+`mgba/build/sdl/mgba` — the SDL2 build of the mGBA tree at `mgba/`
+(version 0.11.0, `mgba/version.cmake:4-8`, included at
+`mgba/CMakeLists.txt:173`; build artifact `mgba/build/libmgba.so.0.11.0`).
+Resolved at
+`scripts/generate_goldens.py:27` (`MGBA_BIN`) and
+`scripts/verify/verify_rom.sh:10` (`MGBA_PATH`); `generate_goldens.py:81-84`
+exits with an error if the binary is missing.
 
-### 1.3 Why `SDL_VIDEODRIVER=offscreen` works
+### 1.3 Why `offscreen` works but `dummy` produces 33-byte artifacts
 
-SDL2's **offscreen** driver is a real, in-memory video device: it allocates a framebuffer
-(240×160 for the GBA window) and all blits land in that buffer. `emu:screenshot()` reads the
-window's pixel buffer, so it reads *actual rendered pixels*. No display server, no X, no
-window manager is involved. This is why it is the only driver the project trusts
-(`AGENTS.md:120`: "Do NOT use `SDL_VIDEODRIVER=dummy` (causes 33-byte segfault artifacts)";
-`docs/reference/test-roms.md:268`: goldens require
-`SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy`).
+**What the repo documents (empirical):** `AGENTS.md:120` and `RUNBOOK.md:51`
+record that `SDL_VIDEODRIVER=dummy` produces a **33-byte PNG** (a segfault
+artifact, not a screenshot), and `RUNBOOK.md:141`/`AGENTS.md:120` record that
+`xvfb-run` alone produces >200B **all-black** goldens. `validate_golden.py:3-6`
+independently documents the class of failure: "mGBA in offscreen mode can
+produce tiny PNG files (33B, 507B) that are segfault artifacts". The repo
+does not contain an mGBA-source-level write-up of the dummy/x11 failure
+modes; these are recorded observations from the project's headless-server
+experience.
 
-### 1.4 Why `SDL_VIDEODRIVER=dummy` produces 33-byte artifacts
+**Mechanism (inferred from SDL driver semantics, not verified in mGBA
+source):** SDL video drivers have different fidelity:
 
-Observed behavior (documented in-repo): mGBA with the **dummy** video driver writes a
-degenerate ~33-byte PNG (occasionally ~507B) instead of a real screenshot
-(`AGENTS.md:120`; `scripts/verify/validate_golden.py:4-6`: "mGBA in offscreen mode can produce
-tiny PNG files (33B, 507B) that are segfault artifacts, not real reference images").
+- `offscreen`: full-fidelity driver that allocates a real system-memory
+  surface; window/texture APIs operate normally, so mGBA's render loop
+  writes real pixels and the screenshot callback reads real pixels back.
+- `dummy`: a minimal driver with no real surface; texture operations are
+  stubbed or fail. When mGBA's screenshot path runs against a surface the
+  dummy driver never populated, the resulting capture is a degenerate/corrupt
+  file — in this project's experience 33 bytes (effectively just a PNG
+  header; the capture path errors out and the truncated write is what lands
+  on disk).
+- `x11` under `xvfb-run`: a real X driver against Xvfb's virtual server. The
+  window exists, so the PNG is well-formed and >200B — but on this server the
+  virtual display does not deliver painted frames to the surface the capture
+  reads (no compositor; render/present timing mismatch), so the callback
+  reads an unpainted (black) surface.
 
-Mechanism (inference — not documented in the repo; mGBA/SDL source not audited for this):
-the **dummy** driver provides *no* pixel buffer at all. mGBA's screenshot path reads the
-window surface that the dummy driver never allocates, so the capture degenerates to a
-near-empty PNG (33 bytes ≈ a valid PNG signature + header with a 1×1 or empty image). The
-project rule is absolute: never use `dummy` for screenshots.
+The practical distinction: `dummy` fails *format* (tiny/corrupt file),
+`x11`+`xvfb` fails *content* (valid file, wrong pixels), `offscreen` is the
+only backend verified to produce correct-content goldens on this server
+(`RUNBOOK.md:51`: "Only `SDL_VIDEODRIVER=offscreen` works").
 
-`SDL_AUDIODRIVER=dummy` is fine and required — audio is irrelevant to visual goldens and there
-is no audio device on a headless box (`scripts/generate_goldens.py:43`).
-
-### 1.5 Why `LD_LIBRARY_PATH` is required
-
-The mGBA binary links against the locally built SDL2/GBA libraries under
-`mgba/build` and `mgba/build/sdl`. In a clean shell (CI, fresh login, a subagent that
-doesn't inherit the build environment) those are not on the default loader path, and mGBA
-fails to start — which has been misdiagnosed as ROM-specific segfaults before.
-
-- Precedent: `docs/WORKFLOW_SPEEDUPS_2026-11-04.md:47` (FS-2026-11-04-08) — "verify_rom.sh
-  didn't export `SDL_VIDEODRIVER=offscreen` + `LD_LIBRARY_PATH` for the mGBA call, causing
-  mGBA to fail in clean shells. This was misdiagnosed as 'mGBA segfaults on
-  proposal_proposal-demo' — the golden was actually valid all along."
-- All four project entry points set it identically (§1.1 citations).
-
----
-
-## 2. Golden-generation commands used by the project
-
-### 2.1 `scripts/run_tests.py` — consumes goldens, does not create them
-
-- `scripts/run_tests.py:40` — `GOLDEN_DIR = PROJECT_ROOT / "test-reports" / "goldens"`.
-- `scripts/run_tests.py:42` — `COMPARE_SCRIPT = .../scripts/verify/compare_screenshots.py`.
-- `scripts/run_tests.py:229-244` — `compare_screenshot()`: searches candidates
-  (`{rom}.png`, `{rom}_f{frame}.png`, `{rom}_f10.png`, `golden_{rom}_frame_{frame}.png`,
-  `golden_{rom}_frame_10.png`), then runs
-  `python3 compare_screenshots.py -s <golden> <transpiled>`.
-- `scripts/run_tests.py:240-241` — no candidate exists → status `"no_golden"`.
-- `scripts/run_tests.py:349-351` — zero-SKIP policy: for visual test types, missing golden →
-  FAIL with `level3_detail = "no golden screenshot for test_type=..."`, never SKIP.
-- L3 gating: `scripts/run_tests.py:7` — "Level 3 (visual): Screenshot comparison with golden
-  — runs if L2 passes"; `run_tests.py:509-519` — summary counts `no_golden` separately.
-
-### 2.2 `scripts/generate_goldens.py` — the batch generator
-
-- `scripts/generate_goldens.py:47-53` — the exact mGBA invocation:
-  `subprocess.run([str(mgba_bin), "-S", str(LUA_SCRIPT), str(rom_path)], ...)` with the env
-  of §1.1 (lines 39-44) and `GBATOPY_SCREENSHOT_PATH`/`GBATOPY_TARGET_FRAME` (lines 40-41).
-- `scripts/generate_goldens.py:27` — `MGBA_BIN = PROJECT_ROOT / "mgba" / "build" / "sdl" / "mgba"`.
-- `scripts/generate_goldens.py:34` — output: `golden_{rom_base}_frame_{frame}.png` (canonical
-  name, matches `run_tests.py`'s first candidate at `:236`).
-- `scripts/generate_goldens.py:72-78` — defaults: `--frames 60`, `--workers 2`, `--timeout 120`.
-- `scripts/generate_goldens.py:56-61` — success = exit code 0 **and** the PNG exists.
-
-### 2.3 `scripts/verify/verify_rom.sh` — one-shot generate + compare
-
-- `scripts/verify/verify_rom.sh:118-121` — exports the three env vars, then runs
-  `GBATOPY_SCREENSHOT_PATH="${TEMP_GOLDEN%.*}" "${MGBA_PATH}" -S "${SCREENSHOT_LUA}" "${ROM_PATH}"`.
-- `scripts/verify/verify_rom.sh:183-195` — validates the produced golden with
-  `validate_golden.py`; if invalid it tells the user to regenerate with
-  `python3 scripts/generate_goldens.py --rom <rom>`.
-
-### 2.4 `scripts/generate_mgba_goldens.sh` — shell variant
-
-- `scripts/generate_mgba_goldens.sh:95-97` — the same three exports.
-- `scripts/generate_mgba_goldens.sh:199-201` — same mGBA command, output
-  `golden_${rom_base}_frame_${frame}.png` (`:191`).
-
-**Exact command** (the one command that generates a frame-60 golden for `hello`):
-
-```sh
-cd /home/d.scasciafratte/gbatopy
-export SDL_VIDEODRIVER=offscreen
-export SDL_AUDIODRIVER=dummy
-export LD_LIBRARY_PATH="$PWD/mgba/build:$PWD/mgba/build/sdl:$LD_LIBRARY_PATH"
-GBATOPY_SCREENSHOT_PATH=test-reports/goldens/golden_hello_frame_60 \
-GBATOPY_TARGET_FRAME=60 \
-  ./mgba/build/sdl/mgba -S scripts/screenshot/screenshot.lua test_roms/roms/hello.gba
-# or simply: python3 scripts/generate_goldens.py --rom hello
-```
+**Why mGBA needs any video driver at all:** mGBA is an SDL application — its
+SDL frontend initializes the video subsystem at startup and the GBA render
+output is presented through that subsystem. `screenshot.lua` (§2.3) calls
+mGBA's built-in `emu:screenshot()` API, which serializes the currently
+presented framebuffer; that path requires the video subsystem to be
+initialized with a working driver, which is what the env vars select.
 
 ---
 
-## 3. Validating a golden PNG
+## 2. Golden generation
 
-The project has a dedicated validator plus a content guard in the comparator.
+### 2.1 The mGBA command
 
-### 3.1 `scripts/verify/validate_golden.py` (primary validator)
+Both generators run the same command shape: **mGBA + a Lua screenshot
+script + the ROM**, driven by env vars:
 
-- `scripts/verify/validate_golden.py:24` — `GOLDEN_SIZE_THRESHOLD = 200`; a PNG smaller than
-  200 bytes is classified as a segfault artifact (check at `:52-56`).
-  **Note on the task brief's "≥500B per project config #11449":** no 500B threshold exists in
-  the current repo. The operative thresholds are **200B** here and **1KB** in
-  `scripts/verify/verify_subagent_claim.py:20-21` (which re-checks subagent claims that a
-  golden is ">1KB"). The 200B figure is also the one in `AGENTS.md:120`
-  ("a golden screenshot <200B (typically 33 bytes) is a segfault artifact").
-- `scripts/verify/validate_golden.py:67-72` — PNG signature check
-  (`\x89PNG\r\n\x1a\n`).
-- `scripts/verify/validate_golden.py:75-90` — IHDR check: must be a 13-byte IHDR and
-  **240×160** (GBA screen dimensions).
-- `scripts/verify/validate_golden.py:4-6` — documents the known artifact sizes: 33B and 507B.
-- Exit codes: 0 valid, 1 invalid, 2 usage (`:11-15`).
+- `scripts/generate_goldens.py:47-53` (`capture_golden`):
 
-Usage:
+  ```python
+  subprocess.run(
+      [str(mgba_bin), "-S", str(LUA_SCRIPT), str(rom_path)],
+      capture_output=True, text=True, timeout=timeout, env=env,
+  )
+  ```
 
-```sh
-python3 scripts/verify/validate_golden.py test-reports/goldens/golden_hello_frame_60.png hello
-python3 scripts/verify/validate_golden.py --batch test-reports/goldens/
-```
+- `scripts/verify/verify_rom.sh:121`:
 
-### 3.2 Pixel-content guard in `scripts/verify/compare_screenshots.py`
+  ```bash
+  GBATOPY_SCREENSHOT_PATH="${TEMP_GOLDEN%.*}" "${MGBA_PATH}" -S "${SCREENSHOT_LUA}" "${ROM_PATH}"
+  ```
 
-The size check alone is not sufficient — a *valid-size* golden can still be all-black (the
-xvfb-run failure mode, §4). The comparator therefore checks content:
+  (note the trailing `.png` is stripped from the path — the Lua script
+  appends it, §2.3).
 
-- `scripts/verify/compare_screenshots.py:46-48` — `count_content_pixels` counts pixels with
-  any channel > 0 (i.e. non-pure-black).
-- `scripts/verify/compare_screenshots.py:92` — `MIN_CONTENT_PCT = 0.5` (% of pixels that must
-  be non-black).
-- `scripts/verify/compare_screenshots.py:96-100` — transpiled output 0% content while golden
-  has content → `inconclusive`, reason "blank-screen regression".
-- `scripts/verify/compare_screenshots.py:101-114` — golden < 0.5% content → if the images
-  match, it still reports pass, but if they differ it is `inconclusive` ("cannot trust
-  match"); golden nearly empty outright → `inconclusive` "golden screenshot may be bad".
+There is no `--headless`/`--screenshot` mGBA flag in these paths; the
+`-S <lua>` script mechanism is what drives capture.
 
-### 3.3 What "valid" should mean (current coverage + gap)
+### 2.2 Env vars that parameterize the capture
 
-| Check | Implemented? | Where |
-|---|---|---|
-| File size ≥ 200B | ✓ | `validate_golden.py:24,52` |
-| Valid PNG signature | ✓ | `validate_golden.py:67` |
-| 240×160 dimensions | ✓ | `validate_golden.py:77-90` |
-| Not all-black (content ≥ 0.5%) | ✓ (in comparator) | `compare_screenshots.py:46-48,92` |
-| Color-count check (e.g. not a single flat color) | ✗ **gap** | — |
+- `GBATOPY_SCREENSHOT_PATH` — output PNG path **without** the `.png`
+  extension (default `/tmp/golden`): `scripts/generate_goldens.py:37,40` and
+  `scripts/screenshot/screenshot.lua:7,10`.
+- `GBATOPY_TARGET_FRAME` — frame number to capture (default 60):
+  `scripts/generate_goldens.py:41`, `scripts/screenshot/screenshot.lua:8,11`.
+- The three headless env vars of §1.1: `scripts/generate_goldens.py:42-44`.
 
-The last row is the gap: `validate_golden.py` has no all-*white* (or any single flat-color)
-check. An all-white 240×160 golden passes both `validate_golden.py` and the non-black content
-check (white pixels are content). If a flat-color golden is ever observed, the fix belongs in
-`validate_golden.py` (e.g. count distinct colors or require variance). Not implemented as of
-2026-11-16.
+### 2.3 The Lua script: `scripts/screenshot/screenshot.lua`
 
----
+- Line 10-11: reads the two env vars.
+- Line 13: registers mGBA's `"frame"` callback (fires once per emulated
+  frame).
+- Line 15-18: when `current >= target_frame`, calls `emu:screenshot(name ..
+  ".png")`, prints the capture, and `os.exit(0)` — so a single mGBA run
+  captures exactly one golden and exits.
 
-## 4. The `xvfb-run` failure mode
+### 2.4 `scripts/generate_goldens.py` (batch generator)
 
-### 4.1 Observed behavior (documented in-repo)
+- Golden output path: `test-reports/goldens/golden_{rom_base}_frame_{N}.png`
+  (`scripts/generate_goldens.py:33-34`, `GOLDEN_DIR` at :25).
+- Default frame: 60 (`:73-74`, `--frames` default `"60"`); multiple frames
+  per ROM supported (`:90`, `:111-114`).
+- Parallelism: `ProcessPoolExecutor`, 2 workers default (`:76`, `:126-129`).
+- Post-run check: success requires mGBA exit 0 **and** the file to exist
+  (`:56-61`); no size/validity check here — validation happens downstream
+  (`validate_golden.py`, §3).
+- Exit code: 1 if any capture failed (`:144`).
 
-`AGENTS.md:120`: "Do NOT use `xvfb-run` alone (produces >200B but all-black blank goldens)."
+### 2.5 `scripts/verify/verify_rom.sh` (one-shot)
 
-So a golden produced under `xvfb-run` **passes** the size/signature/IHDR checks of
-`validate_golden.py` (it is a real 240×160 PNG, well over 200B) but is **all black**. This is
-why the project standardizes on `offscreen` and why `compare_screenshots.py` carries the
-content check (§3.2) — a black golden compared against a blank transpiled output would
-otherwise be a false PASS.
+- Defaults: `THRESHOLD_PCT=30`, `FRAME_COUNT=60` (`:13-14`); `--frame=N`
+  and `--no-golden` flags (`:56-63`).
+- Golden path here is `test-reports/goldens/{ROM_BASENAME}.png`
+  (`:107`) — a *different* naming than `generate_goldens.py`;
+  `run_tests.py` handles both (§2.6).
+- Flow: generate golden (`:112-130`) → build transpiler (`:132-139`) →
+  transpile (`:141-151`) → run transpiled Python
+  `python3 gba_<rom>.py --headless --frame=${FRAME_COUNT} --screenshot=...`
+  under a systemd user scope with `MemoryMax` cap (default 2G, `:153-175`;
+  the `--setenv=SDL_VIDEODRIVER=offscreen`/`SDL_AUDIODRIVER` at `:163-165`
+  are for the **transpiled Python process**, which is also a pygame/SDL app)
+  → validate golden (`:183-198`) → compare (`:201-207`).
+- Invalid golden → prints "SKIP: ... invalid golden screenshot" and exits 0
+  clearly marked (`:188-196`), with the regeneration command
+  (`:195`).
+- Compare: `python3 scripts/verify/compare_screenshots.py -s <golden>
+  <transpiled> --threshold 30` (`:204-207`).
 
-### 4.2 Why xvfb-run yields all-black images
+### 2.6 `scripts/run_tests.py` (regression runner)
 
-Mechanism (inference — the repo documents only the symptom): `xvfb-run` starts a headless X
-server and SDL2 uses its **X11** driver. The window's pixel storage lives in the X server's
-pixmap, not in the process's memory. Two things conspire:
-
-1. On a bare Xvfb with no window manager, the mGBA window is created but never reliably
-   mapped/exposed, and the X11 driver's pixel readback is therefore undefined — typically
-   zero-filled (black).
-2. Unlike the offscreen driver, there is no synchronous in-process framebuffer the
-   `emu:screenshot()` readback can rely on; it reads back whatever the X server happened to
-   hold for that window, which before/without a real render pass is black.
-
-The net effect: a structurally valid PNG whose pixels never carried the rendered frame.
-Because the size check cannot distinguish it from a good golden, the project rule
-(`AGENTS.md:120`) forbids `xvfb-run` for golden generation, and `compare_screenshots.py:96-114`
-is the backstop that turns such a comparison into `inconclusive` instead of a silent PASS.
-
-### 4.3 Checklist for any new golden pipeline
-
-1. `SDL_VIDEODRIVER=offscreen` (never `dummy` for video; `dummy` OK for audio),
-   `SDL_AUDIODRIVER=dummy`, `LD_LIBRARY_PATH` pointing at `mgba/build` + `mgba/build/sdl`.
-2. Capture via `mgba -S scripts/screenshot/screenshot.lua <rom>` with
-   `GBATOPY_SCREENSHOT_PATH` / `GBATOPY_TARGET_FRAME` set.
-3. `python3 scripts/verify/validate_golden.py <golden.png>` → must print `VALID ... 240x160`.
-4. Run the comparison through `compare_screenshots.py` (or `verify_rom.sh`), which enforces
-   the ≥0.5% content rule on the golden.
-5. Subagent-claimed goldens additionally re-verified via
-   `scripts/verify/verify_subagent_claim.py` (>1KB + 240×160 + PNG header checks,
-   `:13-31`).
-
----
-
-## 5. Sources
-
-Project (local):
-- `AGENTS.md:120` (rule 15) — canonical headless env; dummy/xvfb-run failure modes.
-- `scripts/generate_goldens.py` — batch golden generation (env `:39-44`, invocation `:47-53`,
-  naming `:33-34`, defaults `:72-78`).
-- `scripts/verify/verify_rom.sh` — one-shot verify (env `:118-121`, mGBA call `:121`,
-  golden validation `:183-195`).
-- `scripts/generate_mgba_goldens.sh` — shell batch generator (env `:95-97`, `:194-201`).
-- `scripts/screenshot/screenshot.lua` — mGBA Lua capture script (`:10-20`).
-- `scripts/verify/validate_golden.py` — golden validity checks (threshold `:24`, signature
-  `:67`, IHDR 240×160 `:75-90`, artifact sizes `:4-6`).
-- `scripts/verify/compare_screenshots.py` — pixel comparison + content guard
-  (`:46-48`, `:92-114`).
-- `scripts/run_tests.py` — golden lookup (`:40`, `:233-244`), zero-SKIP on missing golden
+- L3 runs only after L2 (`:7` docstring).
+- Transpiled execution: `python3 <py> --headless --frame={frame}
+  --screenshot <path> --max-instrs {max_instrs}`
+  (`:189-200`); `DEFAULT_TIMEOUT = 300` (`:49`) and
+  `DEFAULT_MAX_INSTRS = 25_000_000` (`:50`), overridable per-ROM via
+  `test-roms-config.toml` (`:76-94` — fallbacks there are 180s/20M).
+  **Drift note:** `AGENTS.md` rule 8d describes this as "10M instructions,
+  90s timeout"; the script's current defaults are 25M/300s.
+- Golden lookup (`compare_screenshot`, `:229-247`): candidate list in order
+  (`:233-237`): `{rom_base}.png`, `{rom_base}_f{frame}.png`,
+  `{rom_base}_f10.png`, `golden_{rom_base}_frame_{frame}.png`,
+  `golden_{rom_base}_frame_10.png`; first existing wins (`:239`).
+- Missing golden → status `no_golden` (`:240-241`); for non-visual test
+  types with no golden the result is FAIL, not SKIP — zero-SKIP policy
   (`:349-351`).
-- `scripts/verify/verify_subagent_claim.py:13-31` — subagent claim re-verification (>1KB,
-  240×160, PNG header).
-- `docs/reference/test-roms.md:268` — offscreen/dummy env requirement for goldens.
-- `docs/WORKFLOW_SPEEDUPS_2026-11-04.md:47` — LD_LIBRARY_PATH/self-containment precedent.
+- Comparison delegates to `compare_screenshots.py -s` (`:244`,
+  `COMPARE_SCRIPT` at `:42`, `GOLDEN_DIR` at `:40`).
+- Summary counts `no_golden` ROMs separately in the report
+  (`:509-519`).
 
-Background (inference, not repo-cited):
-- SDL2 video driver behavior (offscreen = in-memory framebuffer; dummy = no pixel buffer;
-  X11 = server-backed pixmap) — standard SDL2 architecture; specific mGBA screenshot code path
-  not audited in this session.
+---
+
+## 3. Golden PNG validation
+
+Two layers exist in the repo, with **different thresholds**:
+
+### 3.1 `scripts/verify/validate_golden.py` — the golden integrity validator
+
+Used by `verify_rom.sh` (`:185`). Checks, in order:
+
+1. **File size ≥ 200 bytes** — `GOLDEN_SIZE_THRESHOLD = 200`
+   (`scripts/verify/validate_golden.py:24`, applied at `:52`).
+2. **Well-formed PNG header** — 26-byte header readable (`:58-65`), PNG
+   signature `\x89PNG\r\n\x1a\n` present (`:67-72`), IHDR chunk of length 13
+   (`:75-81`).
+3. **Dimensions exactly 240x160** (GBA screen) (`:83-90`).
+
+Valid → `VALID: <path> is <N>B, 240x160 PNG` (`:92`); any failure →
+`INVALID: ...` with the specific reason. Note: **this validator does not
+decode pixel content** — a >200B all-black 240x160 PNG passes it. Pixel-level
+content checks live in the comparator (§3.2).
+
+The docstring documents the failure class: artifacts observed at **33B and
+507B** (`:3-6`, `:38`); the 200B threshold catches the 33B class but **not**
+a hypothetical 507B artifact that also had a valid 240x160 header — hence the
+all-black content check in the comparator is load-bearing.
+
+### 3.2 `scripts/verify/compare_screenshots.py` — pixel content + diff
+
+Used by `run_tests.py` (`:244`) and `verify_rom.sh` (`:204`).
+
+- **Content pixels**: count of pixels that are not pure black, any channel
+  > 0 (`:46-48`).
+- **Diff**: per-pixel `max(|ΔR|,|ΔG|,|ΔB|) > threshold` (default 30) marks a
+  differing pixel (`:74-77`); PASS requires `diff_percentage < 30`
+  (`:93`).
+- **False-positive guards** (`:92-114`), `MIN_CONTENT_PCT = 0.5`:
+  - transpiled blank (0% content) but golden has content →
+    `inconclusive` "blank-screen regression" (`:96-100`);
+  - both nearly empty (<0.5%): pass only if diff < 30, otherwise
+    `inconclusive` "cannot trust match" (`:101-109`);
+  - golden nearly empty → `inconclusive` "golden screenshot may be bad"
+    (`:110-114`).
+  So a **valid-format but all-black golden** (the `xvfb-run` failure, §1.3)
+  is caught here: the golden's content% < 0.5 → INCONCLUSIVE, and a
+  black-on-black "match" never silently PASSes.
+- Exit code: 0 only on pass (`:352`).
+
+### 3.3 `scripts/verify/verify_subagent_claim.py` — stricter 1024B threshold
+
+A separate validator used to check subagent-reported goldens:
+`GOLDEN_SIZE_THRESHOLD = 1024` (`:39`). `check_golden` (`:142-155`) performs
+only an existence check and the ≥1024B size check — it has **no pixel-content
+or all-black check**. Pixel-level content guards therefore live exclusively in
+`compare_screenshots.py` (§3.2); an all-black 240x160 golden larger than 1024B
+passes this validator and is caught only when a comparison actually runs.
+
+### 3.4 The task brief's "≥500B per project config #11449"
+
+No 500B threshold and no "#11449" reference exist in the current repo. The
+most likely origin of "500B" is the **507B artifact** documented at
+`validate_golden.py:3-6` (observed segfault artifact size) — i.e. "reject
+anything that looks like the 507B artifact" rather than a configured
+threshold. The actual in-effect thresholds are:
+
+| Check | Threshold | Location |
+| --- | --- | --- |
+| Golden size (integrity) | ≥ 200 B | `validate_golden.py:24` |
+| Golden size (subagent claims) | ≥ 1024 B | `verify_subagent_claim.py:39` |
+| Golden dimensions | 240x160 | `validate_golden.py:86-90` |
+| Golden content | ≥ 0.5% non-black (else INCONCLUSIVE) | `compare_screenshots.py:92,110-114` |
+| PASS diff | < 30% differing pixels (per-pixel Δ>30) | `compare_screenshots.py:74-77,93` |
+
+`RUNBOOK.md:143` still cites the ">200B" rule — consistent with
+`validate_golden.py:24`.
+
+### 3.5 Validation summary
+
+A valid golden must satisfy **all** of:
+1. Exists, ≥ 200B (or ≥ 1024B for subagent-claim checks).
+2. Well-formed PNG, 240x160.
+3. ≥ 0.5% non-black pixels (else the comparison is INCONCLUSIVE, never a
+   silent PASS).
+4. Present at a path `run_tests.py` searches
+   (`run_tests.py:233-237`); absence → `no_golden` → FAIL, never SKIP
+   (`run_tests.py:349-351`).
+
+---
+
+## 4. What goes wrong with `xvfb-run`
+
+Empirically (`AGENTS.md:120`, `RUNBOOK.md:141`): `xvfb-run` alone produces
+goldens that are **>200B but all-black**. Why each check does or doesn't
+catch it:
+
+1. mGBA under Xvfb initializes a real X window → the capture writes a
+   well-formed PNG, so the **size check passes** (>200B) and the **PNG
+   signature/IHDR checks pass** (`validate_golden.py:58-81`).
+2. The virtual display never delivers painted frames to the surface the
+   `emu:screenshot()` callback serializes (§1.3) → the image is all black.
+3. The all-black content is caught by `compare_screenshots.py`:
+   golden content < 0.5% → INCONCLUSIVE "golden screenshot may be bad"
+   (`compare_screenshots.py:110-114`); and black-on-black matches are
+   explicitly blocked from PASS by the both-nearly-empty guard
+   (`compare_screenshots.py:101-109`).
+
+Note the guard is on the *comparator*, not the *validator*:
+`validate_golden.py` will happily report `VALID` for an all-black 240x160
+PNG. This is a known gap (flagged for follow-up in `WORKPLAN.md` if
+absent). `offscreen` avoids the whole class of problem because the surface
+is a plain system-memory buffer written synchronously by the renderer, with
+no X present path in between.
+
+`RUNBOOK.md:51` states the standing rule: "Never use
+`SDL_VIDEODRIVER=dummy` or `xvfb-run` — they produce segfault artifacts or
+all-black goldens. Only `SDL_VIDEODRIVER=offscreen` works."
+
+---
+
+## 5. Source list
+
+### Project scripts (this repo)
+
+- `scripts/generate_goldens.py:27` — mGBA binary path
+- `scripts/generate_goldens.py:33-34` — golden output path convention
+- `scripts/generate_goldens.py:37-41` — capture env vars (screenshot path,
+  target frame, SDL offscreen/dummy, LD_LIBRARY_PATH)
+- `scripts/generate_goldens.py:47-53` — mGBA command (`-S screenshot.lua`)
+- `scripts/generate_goldens.py:56-61` — post-run existence check
+- `scripts/generate_goldens.py:73-74,76,126-129,144` — frames/workers/exit
+- `scripts/verify/verify_rom.sh:10-15` — config (mGBA path, lua, threshold,
+  frame)
+- `scripts/verify/verify_rom.sh:118-121` — golden generation command + env
+- `scripts/verify/verify_rom.sh:153-175` — transpiled run under systemd
+  memory scope
+- `scripts/verify/verify_rom.sh:183-198` — golden validation + SKIP path
+- `scripts/verify/verify_rom.sh:204-207` — compare invocation
+- `scripts/screenshot/screenshot.lua:10-18` — frame callback,
+  `emu:screenshot()`, `os.exit(0)`
+- `scripts/verify/validate_golden.py:3-6,24` — artifact class (33B/507B),
+  200B threshold
+- `scripts/verify/validate_golden.py:52-92` — size/header/dimension checks
+- `scripts/verify/verify_subagent_claim.py:39` — 1024B threshold
+- `scripts/verify/verify_subagent_claim.py:142-155` — `check_golden`
+  (existence + size only; no pixel checks)
+- `scripts/verify/compare_screenshots.py:46-48` — content-pixel count
+- `scripts/verify/compare_screenshots.py:74-77,93` — diff threshold logic
+- `scripts/verify/compare_screenshots.py:92-114` — blank/guard rails
+  (INCONCLUSIVE states)
+- `scripts/run_tests.py:40,42` — golden dir + compare script paths
+- `scripts/run_tests.py:49-50` — default timeout (300s) / max-instrs (25M)
+- `scripts/run_tests.py:189-200` — transpiled execution command
+- `scripts/run_tests.py:229-247` — golden lookup + no_golden + compare
+- `scripts/run_tests.py:349-351,509-519` — zero-SKIP FAIL + summary
+
+### Project docs / rules
+
+- `AGENTS.md:120` — rule 15 (golden validation + headless setup)
+- `RUNBOOK.md:51` — golden-generation warning (only offscreen works)
+- `RUNBOOK.md:136-141` — "mGBA on Headless Server" section
+- `RUNBOOK.md:143` — >200B validation note
+- `docs/reference/test-roms.md:268` — offscreen env note
+
+### mGBA (this repo's tree, `mgba/`, v0.11.0)
+
+- `mgba/version.cmake:4-8` (included at `mgba/CMakeLists.txt:173`) —
+  version 0.11.0
+- The SDL driver failure mechanisms in §1.3 are inferred from SDL driver
+  semantics; the repo's mGBA tree contains no source-level explanation of
+  the dummy/x11 failure modes. The empirical results are the project's
+  recorded observations (`AGENTS.md:120`, `RUNBOOK.md:51,141`,
+  `validate_golden.py:3-6`).

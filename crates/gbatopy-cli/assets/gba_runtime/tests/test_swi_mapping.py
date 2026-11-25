@@ -49,6 +49,9 @@ from pathlib import Path
 # GBATEK SWI mapping (authoritative reference)
 # Only include SWIs that are actually implemented in the codebase
 SWI_REFERENCE = {
+    # Source: mgba/include/mgba/internal/gba/bios.h (the emulator we verify against).
+    # The earlier table had every sound SWI from 0x19 up one number low, and invented
+    # aliases ("Also known as DriverTestControl") that appear in no reference.
     0x00: "SoftReset",
     0x01: "RegRamReset",
     0x02: "Halt",
@@ -62,32 +65,32 @@ SWI_REFERENCE = {
     0x0A: "ArcTan2",
     0x0B: "CpuSet",
     0x0C: "CpuFastSet",
-    # 0x0D: GetBiosChecksum - NOT IMPLEMENTED
+    0x0D: "GetBiosChecksum",
     0x0E: "BgAffineSet",
     0x0F: "ObjAffineSet",
-    0x10: "BitUnPack",  # Also known as DriverTestWait
-    0x11: "LZ77UnCompWram",  # Also known as DriverTestSkip
-    0x12: "LZ77UnCompVram",  # Also known as DriverTestControl
-    0x13: "HuffmanUnComp",  # Also known as SqrtArm
-    0x14: "RLUnCompWram",  # Also known as ConvToFloat
-    0x15: "RLUnCompVram",  # Also known as SoundBiasChange
-    0x16: "Diff8bitUnFilterWram",  # Also known as HardReset
-    0x17: "Diff8bitUnFilterVram",  # Also known as SoundDriverInit
-    0x18: "Diff16bitUnFilter",  # Also known as SoundDriverMode
-    0x19: "SoundDriverMain",
-    0x1A: "SoundDriverVSync",
-    0x1B: "SoundChannelClear",
-    0x1C: "SoundHardwareIO",  # Also known as SoundDriverVSync in some docs
-    0x1D: "MidiKey2Freq",
-    0x1E: "SoundVariableSet",  # Also known as SoundDriverInit in some docs
-    0x1F: "SoundVariableSet",  # BUG: was mislabeled as SoundDriverVSyncOff
+    0x10: "BitUnPack",
+    0x11: "LZ77UnCompWram",
+    0x12: "LZ77UnCompVram",
+    0x13: "HuffmanUnComp",
+    0x14: "RLUnCompWram",
+    0x15: "RLUnCompVram",
+    0x16: "Diff8bitUnFilterWram",
+    0x17: "Diff8bitUnFilterVram",
+    0x18: "Diff16bitUnFilter",
+    0x19: "SoundBias",
+    0x1A: "SoundDriverInit",
+    0x1B: "SoundDriverMode",
+    0x1C: "SoundDriverMain",
+    0x1D: "SoundDriverVSync",
+    0x1E: "SoundChannelClear",
+    0x1F: "MidiKey2Freq",
     0x28: "SoundDriverVSyncOff",
 }
 
 # Critical SWIs that MUST have correct labels (no aliasing allowed)
 CRITICAL_SWI_MAPPINGS = {
-    0x1F: "SoundVariableSet",  # Must NOT be SoundDriverVSyncOff
-    0x28: "SoundDriverVSyncOff",  # Must NOT be SoundVariableSet
+    0x1F: "MidiKey2Freq",  # per mgba bios.h; MUST NOT be SoundVariableSet/SoundDriverVSyncOff
+    0x28: "SoundDriverVSyncOff",  # MUST NOT be SoundVariableSet
 }
 
 # Files to check (relative to project root)

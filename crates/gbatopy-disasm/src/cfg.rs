@@ -9,6 +9,253 @@ use crate::thumb::ThumbDecoder;
 use crate::{AddressingMode, ArmMode, Operand};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// Helper: check if instruction reads PC (r15) as a source operand.
+///
+/// This checks ALL operands for r15 references, including:
+/// - Register operands (r15)
+/// - Shifted register operands (r15)
+/// - Memory address base registers (r15)
+/// - Branch instructions (which implicitly read PC)
+/// - High-register ADD/SUB forms with Rm == PC
+fn reads_r15_from_operands(operands: &[Operand], op: &str) -> bool {
+    let base_op = op.trim_end_matches(|c: char| c.is_ascii_lowercase());
+
+    // Branch family implicitly reads PC
+    if matches!(
+        base_op,
+        "B" | "BL" | "BX" | "BLX" | "CBZ" | "CBNZ" | "BL_SUFFIX"
+    ) || op.starts_with("BEQ")
+        || op.starts_with("BNE")
+        || op.starts_with("BCC")
+        || op.starts_with("BCS")
+        || op.starts_with("BEQ")
+        || op.starts_with("BNE")
+        || op.starts_with("BGE")
+        || op.starts_with("BLT")
+        || op.starts_with("BGT")
+        || op.starts_with("BLE")
+    {
+        return true;
+    }
+
+    // Check all operands for r15 references
+    for operand in operands {
+        match operand {
+            Operand::Register(r) if *r == 15 => return true,
+            Operand::ShiftedRegister { reg: r, .. } if *r == 15 => return true,
+            Operand::MemoryAddress { base: r, .. } if *r == 15 => return true,
+            Operand::PcRelative(_) => return true, // Explicit PC-relative addressing
+            _ => {}
+        }
+    }
+
+    false
+}
+
+/// Detects Thumb jump-table idioms by looking BACKWARDS from the `add pc, rX` instruction.
+///
+/// The idiom (common in switch statements):
+///   1. add  rX, pc        ; rX = table base (currently (addr+4) & !3)
+///   2. ldrb rX, [rX, #off] ; or ldrh — read an index/offset from the table
+///   3. lsls rX, rX, #1    ; *2
+///   4. add  pc, rX        ; jump to base + 2*index (this is `jump_addr`)
+///
+/// This function looks BACKWARDS from `jump_addr` to detect the pattern.
+/// Returns a vector of discovered branch targets (case body addresses).
+fn discover_thumb_jump_table_backward(
+    rom: &[u8],
+    jump_addr: u32,
+    rn_reg: u8,
+    rom_offset: usize,
+    arm_decoder: &ArmDecoder,
+    thumb_decoder: &ThumbDecoder,
+) -> Vec<u32> {
+    let mut targets = Vec::new();
+
+    // We need to look back 6 bytes (3 Thumb instructions) from the jump instruction.
+    if rom_offset < 6 {
+        return targets;
+    }
+
+    // Decode instruction 3 (2 bytes before jump): LSLS Rd, Rd, #1
+    let hw3_offset = rom_offset - 2;
+    let hw3 = u16::from_le_bytes([rom[hw3_offset], rom[hw3_offset + 1]]);
+    let (op3, ops3, _) = thumb_decoder.decode(hw3, jump_addr - 4);
+
+    // Check if it's LSLS with imm5=1
+    let is_lsl = op3 == "LSL" || op3 == "LSLS";
+    let lsl_matches = if is_lsl && ops3.len() >= 3 {
+        matches!(&ops3[0], Operand::Register(r) if *r == rn_reg)
+            && matches!(&ops3[1], Operand::Register(r) if *r == rn_reg)
+            && matches!(&ops3[2], Operand::Immediate(imm) if *imm == 1)
+    } else {
+        false
+    };
+
+    if !lsl_matches {
+        return targets;
+    }
+
+    // Decode instruction 2 (4 bytes before jump): LDRB/LDRH Rd, [Rn, #off]
+    let hw2_offset = rom_offset - 4;
+    let hw2 = u16::from_le_bytes([rom[hw2_offset], rom[hw2_offset + 1]]);
+    let (op2, ops2, _) = thumb_decoder.decode(hw2, jump_addr - 6);
+
+    // Check if it's LDRB or LDRH with the same Rd register
+    let is_load_byte_or_half = op2 == "LDRB" || op2 == "LDRH";
+    let load_matches = if is_load_byte_or_half && ops2.len() >= 2 {
+        // LDRB/LDRH Rd, [Rn, #imm]: operands are [Rd, MemAddr{base, imm}]
+        if let Operand::Register(rd) = &ops2[0] {
+            if *rd == rn_reg {
+                // Check the base register in the memory address
+                if let Operand::MemoryAddress { base, .. } = &ops2[1] {
+                    *base == rn_reg
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !load_matches {
+        return targets;
+    }
+
+    // Extract the load offset for table address calculation
+    let load_offset = if op2 == "LDRB" {
+        if let Operand::MemoryAddress {
+            offset: AddressingMode::ImmediateOffset(off),
+            ..
+        } = &ops2[1]
+        {
+            *off as u32
+        } else {
+            return targets;
+        }
+    } else {
+        // LDRH: decoder already multiplies imm5 by 2, so use directly
+        if let Operand::MemoryAddress {
+            offset: AddressingMode::ImmediateOffset(off),
+            ..
+        } = &ops2[1]
+        {
+            *off as u32
+        } else {
+            return targets;
+        }
+    };
+
+    // Decode instruction 1 (6 bytes before jump): ADD Rd, PC, #imm8
+    let hw1_offset = rom_offset - 6;
+    let hw1 = u16::from_le_bytes([rom[hw1_offset], rom[hw1_offset + 1]]);
+    let (op1, ops1, _) = thumb_decoder.decode(hw1, jump_addr - 6);
+
+    // Check if it's ADD Rd, PC, #imm8 (format_12) OR ADD Rd, Rd, PC (format_5)
+    let is_add_pc = (op1 == "ADD" || op1 == "ADDS") && ops1.len() >= 3;
+    let add_matches = if is_add_pc && ops1.len() >= 3 {
+        // format_12: ADD Rd, PC, #imm8 -> operands [Rd, PC, imm8]
+        let is_format_12 = matches!(&ops1[1], Operand::Register(r) if *r == 15)
+            && matches!(&ops1[2], Operand::Immediate(_));
+
+        // format_5: ADD Rd, Rd, PC -> operands [Rd, Rd, PC] (capstone shows as "add Rd, pc")
+        let is_format_5 = matches!(&ops1[0], Operand::Register(r) if *r == rn_reg)
+            && matches!(&ops1[1], Operand::Register(r) if *r == rn_reg)
+            && matches!(&ops1[2], Operand::Register(r) if *r == 15);
+
+        is_format_12 || is_format_5
+    } else {
+        false
+    };
+
+    if !add_matches {
+        return targets;
+    }
+
+    // Extract table base from ADD instruction
+    let table_base = if ops1.len() >= 3 {
+        if let Operand::Immediate(imm) = &ops1[2] {
+            if matches!(&ops1[1], Operand::Register(r) if *r == 15) {
+                // format_12: ADD Rd, PC, #imm8
+                // The ADD instruction is at jump_addr - 6, so PC = ((jump_addr - 6) + 4) & !3
+                let pc_val = ((jump_addr - 6) + 4) & !3;
+                pc_val.wrapping_add(*imm)
+            } else {
+                return targets;
+            }
+        } else if matches!(&ops1[2], Operand::Register(r) if *r == 15) {
+            // format_5: ADD Rd, Rd, PC (capstone shows as "add Rd, pc")
+            // Format 5 reads the PC unmasked (mgba/src/arm/isa-thumb.c:251-255),
+            // matching the `pc_at_jump = jump_addr + 4` used for the targets below.
+            (jump_addr - 6) + 4
+        } else {
+            return targets;
+        }
+    } else {
+        return targets;
+    };
+
+    // The actual table is at table_base + load_offset
+    let table_addr = table_base + load_offset;
+    let table_rom_offset = (table_addr - 0x08000000) as usize;
+
+    if table_rom_offset >= rom.len() {
+        return targets;
+    }
+
+    // Entry width follows the load: LDRB reads 1-byte entries, LDRH 2-byte ones.
+    let entry_width: usize = if op2 == "LDRH" { 2 } else { 1 };
+    const MAX_TABLE_ENTRIES: usize = 128;
+    for i in 0..MAX_TABLE_ENTRIES {
+        let entry_offset = table_rom_offset + i * entry_width;
+        if entry_offset + entry_width > rom.len() {
+            break;
+        }
+
+        let index = if entry_width == 2 {
+            u16::from_le_bytes([rom[entry_offset], rom[entry_offset + 1]]) as u32
+        } else {
+            rom[entry_offset] as u32
+        };
+        // Target = pc_at_jump + 2*index
+        // pc_at_jump = jump_addr + 4 (Thumb PC is addr+4)
+        let pc_at_jump = jump_addr + 4;
+        let target_addr = pc_at_jump + (index * 2);
+
+        // Validate the target: must be in ROM range
+        if target_addr < 0x08000000 || (target_addr - 0x08000000) as usize >= rom.len() {
+            break;
+        }
+
+        let target_rom_offset = (target_addr - 0x08000000) as usize;
+        if target_rom_offset + 2 > rom.len() {
+            break;
+        }
+
+        // Check if this looks like valid Thumb code
+        let target_hw = u16::from_le_bytes([rom[target_rom_offset], rom[target_rom_offset + 1]]);
+        let (target_op, _, _) = thumb_decoder.decode(target_hw, target_addr);
+
+        if target_op.starts_with("UNKNOWN") || target_op == "UNDEFINED" {
+            break;
+        }
+
+        // Additional check: use looks_like_data_safe to filter out data
+        if looks_like_data_safe(rom, target_addr, ArmMode::Thumb, arm_decoder, thumb_decoder) {
+            break;
+        }
+
+        targets.push(target_addr);
+    }
+
+    targets
+}
+
 /// Detects instructions that write to R15 (PC), making them indirect branches.
 /// This covers:
 /// - LDM with R15 in register list (POP {PC}) — the instruction loads PC from
@@ -151,6 +398,23 @@ fn decode_is_valid_code_run(
         ArmMode::Arm => 4,
         ArmMode::Thumb => 2,
     };
+    // Clamp the run to the bytes actually present. Probing past the end of the ROM
+    // made `decode_is_valid_code` return false for the last `min_run - 1` instructions
+    // of every ROM, so those addresses were declared data and cut from fall-through:
+    // stripes' `b .` idle loop at 0x08000140 lives in that tail and was therefore never
+    // emitted, leaving it to run in `_interp_fallback` (F463).
+    if addr < 0x08000000 {
+        return false;
+    }
+    let offset = (addr - 0x08000000) as usize;
+    if offset >= rom.len() {
+        return false;
+    }
+    let available = (rom.len() - offset) / stride;
+    let min_run = min_run.min(available);
+    if min_run == 0 {
+        return false;
+    }
     for i in 0..min_run {
         let probe = addr + (i * stride) as u32;
         if !decode_is_valid_code(rom, probe, mode, arm_decoder, thumb_decoder) {
@@ -426,6 +690,11 @@ pub struct CfgBuilder {
     /// Registers used in BX/BLX instructions. The post-processing sweep adds
     /// all literal-pool values loaded into these registers as branch targets.
     bx_registers: BTreeSet<u8>,
+    /// IWRAM alias table: maps IWRAM addresses to their ROM source.
+    /// Used to resolve self-relocating code that copies itself from ROM to IWRAM
+    /// at runtime, then BX to the IWRAM copy.
+    /// Format: iwram_addr → (rom_src_addr, copy_length)
+    iwram_alias_table: HashMap<u32, (u32, usize)>,
 }
 
 /// BFS pass configuration context for CfgBuilder.
@@ -1305,6 +1574,11 @@ impl CfgBuilder {
         eprintln!("  CFG: detecting IWRAM .data copy mappings...");
         let mut iwram_entry_targets: Vec<(u32, ArmMode)> = Vec::new();
 
+        // IWRAM alias table: detect code-copy sequences and build ROM→IWRAM mappings.
+        // This enables the CFG builder to trace BX Rm when Rm points to IWRAM.
+        eprintln!("  CFG: building IWRAM alias table for self-relocating code...");
+        self.build_iwram_alias_table(rom, &arm_decoder, &thumb_decoder);
+
         for i in (0..rom.len().saturating_sub(12)).step_by(4) {
             let w0 = u32::from_le_bytes([rom[i], rom[i + 1], rom[i + 2], rom[i + 3]]);
             let w1 = u32::from_le_bytes([rom[i + 4], rom[i + 5], rom[i + 6], rom[i + 7]]);
@@ -1346,6 +1620,13 @@ impl CfgBuilder {
                 "    .data copy: ROM 0x{:08X} -> IWRAM 0x{:08X} ({} bytes)",
                 rom_src, w1, copy_size
             );
+
+            // Record the alias. build_iwram_alias_table only recognises the SWI 0x0B/0x0C
+            // and one LDM/STM copy shape, so it misses ROMs that copy with a hand-written
+            // memcpy loop (start-delay does: ldm r1!,{r0} / stm r2!,{r0} at ROM 0x0800019C).
+            // This literal-pool triple is the same copy, with src/dst/length already
+            // bounds-checked above.
+            self.iwram_alias_table.insert(w1, (rom_src, copy_size));
 
             // The .data blob may contain function pointer tables that IWRAM-resident
             // code calls via BLX Rm. Scan the copied bytes for 32-bit values that
@@ -1431,6 +1712,64 @@ impl CfgBuilder {
                     && self.branch_targets.insert(blob_target)
                 {
                     iwram_entry_targets.push((blob_target, blob_mode));
+                }
+            }
+        }
+
+        // A self-relocating ROM usually installs its IRQ handler by storing an IWRAM
+        // address into a vector. That handler lives inside the copied block and is not
+        // a function entry anywhere else, so it is never decoded. Resolve it through the
+        // alias table and seed the IWRAM pass from its ROM source.
+        {
+            const VECTOR_ADDRS: [u32; 3] = [0x03007FFC, 0x03007FF8, 0x03007FF4];
+            let debug_cfg = std::env::var("GBATOPY_DEBUG_CFG").unwrap_or_default() == "1";
+            for i in (0..rom.len().saturating_sub(4)).step_by(4) {
+                let w = u32::from_le_bytes([rom[i], rom[i + 1], rom[i + 2], rom[i + 3]]);
+                if !VECTOR_ADDRS.contains(&w) {
+                    continue;
+                }
+                // The handler value sits in a sibling literal, typically just before.
+                for delta in [-4i32, -8, -12, 4, 8] {
+                    let off = i as i32 + delta;
+                    if off < 0 || off as usize + 4 > rom.len() {
+                        continue;
+                    }
+                    let lo = off as usize;
+                    let cand = u32::from_le_bytes([rom[lo], rom[lo + 1], rom[lo + 2], rom[lo + 3]]);
+                    if !(0x03000000..0x03008000).contains(&cand) {
+                        continue;
+                    }
+                    let resolved =
+                        self.iwram_alias_table
+                            .iter()
+                            .find_map(|(dst, &(rom_src, size))| {
+                                if *dst <= cand && cand < *dst + size as u32 {
+                                    Some(rom_src + (cand - *dst))
+                                } else {
+                                    None
+                                }
+                            });
+                    let Some(rom_addr) = resolved else { continue };
+                    let target = rom_addr & !1;
+                    let mode = if rom_addr & 1 == 1 {
+                        ArmMode::Thumb
+                    } else {
+                        ArmMode::Arm
+                    };
+                    if looks_like_data_soft(rom, target, mode, &arm_decoder, &thumb_decoder) {
+                        continue;
+                    }
+                    if !decode_is_valid_code_run(rom, target, mode, 8, &arm_decoder, &thumb_decoder)
+                    {
+                        continue;
+                    }
+                    if debug_cfg {
+                        eprintln!(
+                            "    vector handler 0x{:08X} -> ROM 0x{:08X} ({:?})",
+                            cand, target, mode
+                        );
+                    }
+                    iwram_entry_targets.push((target, mode));
                 }
             }
         }
@@ -1576,24 +1915,25 @@ impl CfgBuilder {
             match stmfd_pos {
                 Some(i) => {
                     let target: u32 = 0x08000000 + off as u32;
-                    if !self.branch_targets.contains(&target) {
-                        if decode_is_valid_code_run(
+                    if !self.branch_targets.contains(&target)
+                        && decode_is_valid_code_run(
                             rom,
                             target,
                             ArmMode::Arm,
                             16,
                             &arm_decoder,
                             &thumb_decoder,
-                        ) && !looks_like_data_soft(
+                        )
+                        && !looks_like_data_soft(
                             rom,
                             target,
                             ArmMode::Arm,
                             &arm_decoder,
                             &thumb_decoder,
-                        ) && self.branch_targets.insert(target)
-                        {
-                            arm_prologue_targets.push((target, ArmMode::Arm));
-                        }
+                        )
+                        && self.branch_targets.insert(target)
+                    {
+                        arm_prologue_targets.push((target, ArmMode::Arm));
                     }
                     // Skip past the STMFD to avoid re-detecting from a later offset
                     off += (i + 1) * 4;
@@ -1882,6 +2222,425 @@ impl CfgBuilder {
         }
     }
 
+    /// Validates a detected ROM→IWRAM copy and records it in the alias table.
+    #[allow(clippy::too_many_arguments)]
+    fn record_iwram_alias(
+        &mut self,
+        swi_num: u32,
+        offset: u32,
+        r0_val: Option<u32>,
+        r1_val: Option<u32>,
+        r2_val: Option<u32>,
+        debug_cfg: bool,
+        rom_len: usize,
+    ) {
+        const IWRAM_START: u32 = 0x03000000;
+        const IWRAM_END: u32 = 0x03008000;
+        const MAX_COPY_SIZE: usize = 0x4000;
+        const MIN_COPY_SIZE: usize = 32;
+
+        let Some(dst) = r1_val else {
+            if debug_cfg {
+                eprintln!(
+                    "    REJECTED: SWI 0x{:02X} at 0x{:08X} missing r1=dst",
+                    swi_num, offset
+                );
+            }
+            return;
+        };
+        if !(IWRAM_START..IWRAM_END).contains(&dst) {
+            if debug_cfg {
+                eprintln!(
+                    "    REJECTED: SWI 0x{:02X} at 0x{:08X} dst=0x{:08X} not in IWRAM",
+                    swi_num, offset, dst
+                );
+            }
+            return;
+        }
+        let Some(src) = r0_val else {
+            if debug_cfg {
+                eprintln!(
+                    "    REJECTED: SWI 0x{:02X} at 0x{:08X} missing r0=src (dst=0x{:08X})",
+                    swi_num, offset, dst
+                );
+            }
+            return;
+        };
+        if !(0x08000000..0x0A000000).contains(&src) {
+            if debug_cfg {
+                eprintln!(
+                    "    REJECTED: SWI 0x{:02X} at 0x{:08X} src=0x{:08X} not in ROM range (dst=0x{:08X})",
+                    swi_num, offset, src, dst
+                );
+            }
+            return;
+        }
+
+        // r2 is the CpuSet control register: bits 0-20 = count, bit 24 = 32-bit mode.
+        // CpuSet (0x0B) is 16-bit by default; CpuFastSet (0x0C) is always 32-bit.
+        let control = r2_val.unwrap_or(0);
+        let count = (control & 0x1FFFF) as usize;
+        let unit = if swi_num == 0x0B && (control & 0x0100_0000) == 0 {
+            2
+        } else {
+            4
+        };
+        let copy_size = count * unit;
+
+        if !(MIN_COPY_SIZE..=MAX_COPY_SIZE).contains(&copy_size) {
+            if debug_cfg {
+                eprintln!(
+                    "    REJECTED: copy size {} out of range [{}..{}] (swi=0x{:02X}, src=0x{:08X}, dst=0x{:08X})",
+                    copy_size, MIN_COPY_SIZE, MAX_COPY_SIZE, swi_num, src, dst
+                );
+            }
+            return;
+        }
+        let src_offset = (src - 0x08000000) as usize;
+        if src_offset + copy_size > rom_len {
+            if debug_cfg {
+                eprintln!(
+                    "    REJECTED: copy size {} exceeds ROM bounds (src_offset=0x{:08X}, rom_len={})",
+                    copy_size, src_offset, rom_len
+                );
+            }
+            return;
+        }
+        self.iwram_alias_table.insert(dst, (src, copy_size));
+        if debug_cfg {
+            eprintln!(
+                "    IWRAM alias: ROM 0x{:08X} → IWRAM 0x{:08X} ({} bytes, SWI 0x{:02X})",
+                src, dst, copy_size, swi_num
+            );
+        }
+    }
+
+    /// Builds the IWRAM alias table by scanning ROM for code-copy patterns.
+    /// Detects:
+    /// 1. CpuFastSet/CpuSet SWI calls with destination in IWRAM range
+    /// 2. Manual word-copy loops (LDM/STR pairs) with IWRAM destination
+    ///
+    /// The alias table maps IWRAM addresses to their ROM source, enabling
+    /// the CFG builder to resolve BX Rm when Rm points to IWRAM-resident code.
+    fn build_iwram_alias_table(
+        &mut self,
+        rom: &[u8],
+        arm_decoder: &ArmDecoder,
+        thumb_decoder: &ThumbDecoder,
+    ) {
+        const IWRAM_START: u32 = 0x03000000;
+        const IWRAM_END: u32 = 0x03008000;
+
+        let debug_cfg = std::env::var("GBATOPY_DEBUG_CFG").unwrap_or_default() == "1";
+
+        if debug_cfg {
+            eprintln!("  CFG: scanning ROM for IWRAM copy patterns...");
+        }
+
+        // Scan for CpuFastSet/CpuSet SWI patterns (Thumb)
+        // CpuSet = SWI 0x0B, CpuFastSet = SWI 0x0C
+        for i in (0..rom.len().saturating_sub(4)).step_by(2) {
+            let offset = 0x08000000u32 + i as u32;
+
+            // Check for Thumb SWI instruction (0xDFxx)
+            let hw = u16::from_le_bytes([rom[i], rom[i + 1]]);
+            if (hw >> 8) == 0xDF {
+                let swi_num = hw & 0xFF;
+                if matches!(swi_num, 0x0B | 0x0C | 0xC0 | 0xC1) {
+                    // Found CpuSet or CpuFastSet
+                    // Try to trace the parameters from preceding instructions
+                    // Standard GBA memcopy signature: r0=src, r1=dst, r2=count/flags
+
+                    // Look back up to 8 instructions for LDR r0,=src / LDR r1,=dst / LDR r2,=count
+                    let lookback_start = i.saturating_sub(32);
+                    let mut r0_val: Option<u32> = None;
+                    let mut r1_val: Option<u32> = None;
+                    let mut r2_val: Option<u32> = None;
+
+                    for j in (lookback_start..i).step_by(2) {
+                        let hw_back = u16::from_le_bytes([rom[j], rom[j + 1]]);
+
+                        // LDR rN, =literal (0x48xx-0x4Fxx)
+                        if (hw_back & 0xF800) == 0x4800 {
+                            let rd = (hw_back >> 8) & 0x7;
+                            let imm8 = ((hw_back & 0xFF) * 4) as u32;
+                            let pc = ((0x08000000u32 + j as u32) + 4) & !3;
+                            let literal_addr = pc + imm8;
+
+                            if (literal_addr - 0x08000000) as usize + 4 <= rom.len() {
+                                let loaded_val = u32::from_le_bytes([
+                                    rom[(literal_addr - 0x08000000) as usize],
+                                    rom[(literal_addr - 0x08000000) as usize + 1],
+                                    rom[(literal_addr - 0x08000000) as usize + 2],
+                                    rom[(literal_addr - 0x08000000) as usize + 3],
+                                ]);
+
+                                match rd {
+                                    0 => r0_val = Some(loaded_val),
+                                    1 => r1_val = Some(loaded_val),
+                                    2 => r2_val = Some(loaded_val),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        // MOV rN, #imm (0x20xx-0x27xx)
+                        else if (hw_back & 0xF800) == 0x2000 {
+                            let rd = (hw_back >> 8) & 0x7;
+                            let imm8 = hw_back & 0xFF;
+                            match rd {
+                                0 => r0_val = Some(imm8 as u32),
+                                1 => r1_val = Some(imm8 as u32),
+                                2 => r2_val = Some(imm8 as u32),
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    self.record_iwram_alias(
+                        swi_num as u32,
+                        offset,
+                        r0_val,
+                        r1_val,
+                        r2_val,
+                        debug_cfg,
+                        rom.len(),
+                    );
+                }
+            }
+        }
+
+        // Scan for ARM-mode CpuFastSet/CpuSet calls. Self-relocating ROMs such as
+        // dynamic-isometric invoke the SWI from ARM code (0xEF0B0000 = `svc #0x0B0000`),
+        // which the Thumb-only scan above never matches.
+        for i in (0..rom.len().saturating_sub(4)).step_by(4) {
+            let offset = 0x08000000u32 + i as u32;
+            let w = u32::from_le_bytes([rom[i], rom[i + 1], rom[i + 2], rom[i + 3]]);
+
+            // ARM SWI: bits 27-24 = 1111
+            if (w & 0x0F00_0000) != 0x0F00_0000 {
+                continue;
+            }
+            let swi_num = (w >> 16) & 0xFF;
+            if swi_num != 0x0B && swi_num != 0x0C {
+                continue;
+            }
+
+            let lookback_start = (i.saturating_sub(32)) & !3;
+            let mut r0_val: Option<u32> = None;
+            let mut r1_val: Option<u32> = None;
+            let mut r2_val: Option<u32> = None;
+
+            let mut j = lookback_start;
+            while j + 4 <= i {
+                let w_back = u32::from_le_bytes([rom[j], rom[j + 1], rom[j + 2], rom[j + 3]]);
+                // ARM `ldr rN, [pc, #imm12]` -> bits 27-16 = 0x59F (rn = PC)
+                if (w_back & 0x0FFF_0000) == 0x059F_0000 {
+                    let rd = (w_back >> 12) & 0xF;
+                    let literal_addr = ((0x08000000u32 + j as u32 + 8) & !3) + (w_back & 0xFFF);
+                    if literal_addr >= 0x08000000
+                        && (literal_addr - 0x08000000) as usize + 4 <= rom.len()
+                    {
+                        let lo = (literal_addr - 0x08000000) as usize;
+                        let loaded =
+                            u32::from_le_bytes([rom[lo], rom[lo + 1], rom[lo + 2], rom[lo + 3]]);
+                        match rd {
+                            0 => r0_val = Some(loaded),
+                            1 => r1_val = Some(loaded),
+                            2 => r2_val = Some(loaded),
+                            _ => {}
+                        }
+                    }
+                }
+                j += 4;
+            }
+
+            self.record_iwram_alias(
+                swi_num,
+                offset,
+                r0_val,
+                r1_val,
+                r2_val,
+                debug_cfg,
+                rom.len(),
+            );
+        }
+
+        // Scan for manual LDM/STM copy loops: pattern is
+        //   LDM r1!, {r0} / STM r2!, {r0} / SUBS r3, #4 / BNE loop
+        // where r2 (destination) is in IWRAM range
+        for i in (0..rom.len().saturating_sub(8)).step_by(2) {
+            if i + 8 > rom.len() {
+                continue;
+            }
+
+            let hw1 = u16::from_le_bytes([rom[i], rom[i + 1]]);
+            let hw2 = u16::from_le_bytes([rom[i + 2], rom[i + 3]]);
+            let hw3 = u16::from_le_bytes([rom[i + 4], rom[i + 5]]);
+            let hw4 = u16::from_le_bytes([rom[i + 6], rom[i + 7]]);
+
+            // Check for LDM r1!, {r0} (0xC8xx where bits 11-8 = 8, bit 0 = 1 for post-increment)
+            let is_ldm = (hw1 & 0xF800) == 0xC800;
+            // Check for STM r2!, {r0} (0xC0xx where bits 11-8 = 8, bit 0 = 1 for post-increment)
+            let is_stm = (hw2 & 0xF800) == 0xC000;
+            // Check for SUBS r3, #4 (0x3B04)
+            let is_subs = hw3 == 0x3B04;
+            // Check for BNE back (0xD1xx)
+            let is_bne = (hw4 & 0xFF00) == 0xD100;
+
+            if debug_cfg {
+                eprintln!("    Checking LDM/STM at 0x{:08X}: hw1=0x{:04X}(ldm={}), hw2=0x{:04X}(stm={}), hw3=0x{:04X}(subs={}), hw4=0x{:04X}(bne={})", 
+                    0x08000000 + i as u32, hw1, is_ldm, hw2, is_stm, hw3, is_subs, hw4, is_bne);
+            }
+
+            if is_ldm && is_stm && is_subs && is_bne {
+                // Found a copy loop pattern
+                // LDM/STM encoding: 1100 1 rn 0 rD
+                // bits 10-8 = rn (base register), bits 7-4 = rD (data register)
+                let ldm_rn = (hw1 >> 8) & 0x7; // base register for LDM (bits 10-8)
+                let stm_rn = (hw2 >> 8) & 0x7; // base register for STM (bits 10-8)
+                let ldm_rd = (hw1 >> 4) & 0xF; // data register for LDM (bits 7-4)
+                let stm_rd = (hw2 >> 4) & 0xF; // data register for STM (bits 7-4)
+
+                // Pattern: LDM r1!, {r0} / STM r2!, {r0}
+                // r1 is source (post-increment), r2 is destination (post-increment), r0 is data register
+                if ldm_rn == 1 && stm_rn == 2 && ldm_rd == 0 && stm_rd == 0 {
+                    // Look forward from the start of the ROM to find r1/r2 initialization
+                    // We want the FIRST LDR r1/r2 before the loop, not the last
+                    let mut r1_val: Option<u32> = None; // source
+                    let mut r2_val: Option<u32> = None; // destination
+
+                    for j in (0..i).step_by(2) {
+                        if j + 2 > rom.len() {
+                            break;
+                        }
+                        let hw_back = u16::from_le_bytes([rom[j], rom[j + 1]]);
+
+                        // LDR rN, [pc, #imm8] (0x48xx-0x4Fxx)
+                        // Encoding: 0100 1rrr iiiiiiii where rrr = register (bits 10-8), imm8 = bits 7-0
+                        // The imm8 is a WORD offset, so the effective address is PC + (imm8 << 2)
+                        if (hw_back & 0xF800) == 0x4800 {
+                            let rd = (hw_back >> 8) & 0x7; // register is bits 10-8
+                            let imm8 = (hw_back & 0xFF) as u32;
+                            // PC = instruction_address + 4, aligned to 4-byte boundary
+                            let pc = ((0x08000000u32 + j as u32) + 4) & !3;
+                            let literal_addr = pc + (imm8 << 2); // imm8 is a word offset!
+
+                            // Only consider literal pool accesses (addresses in the typical literal pool region)
+                            // The literal pool is usually at the end of functions, typically > 0x08000100
+                            if literal_addr >= 0x08000100
+                                && (literal_addr - 0x08000000) as usize + 4 <= rom.len()
+                            {
+                                let loaded_val = u32::from_le_bytes([
+                                    rom[(literal_addr - 0x08000000) as usize],
+                                    rom[(literal_addr - 0x08000000) as usize + 1],
+                                    rom[(literal_addr - 0x08000000) as usize + 2],
+                                    rom[(literal_addr - 0x08000000) as usize + 3],
+                                ]);
+
+                                if debug_cfg {
+                                    eprintln!("      j=0x{:04X}: LDR r{}, [pc, #0x{:02X}] -> literal_addr=0x{:08X}, loaded_val=0x{:08X}", j, rd, imm8, literal_addr, loaded_val);
+                                }
+
+                                match rd {
+                                    1 => {
+                                        if r1_val.is_none()
+                                            && (0x08000000..0x0A000000).contains(&loaded_val)
+                                        {
+                                            r1_val = Some(loaded_val);
+                                            if debug_cfg {
+                                                eprintln!(
+                                                    "        -> r1_val = 0x{:08X} (ROM source)",
+                                                    loaded_val
+                                                );
+                                            }
+                                        }
+                                    } // source
+                                    2 if r2_val.is_none()
+                                        && (IWRAM_START..IWRAM_END).contains(&loaded_val) =>
+                                    {
+                                        r2_val = Some(loaded_val);
+                                        if debug_cfg {
+                                            eprintln!(
+                                                "        -> r2_val = 0x{:08X} (IWRAM dest)",
+                                                loaded_val
+                                            );
+                                        }
+                                    } // destination
+                                    _ => {}
+                                }
+
+                                // Stop if we found both
+                                if r1_val.is_some() && r2_val.is_some() {
+                                    if debug_cfg {
+                                        eprintln!("      Found both r1 and r2, breaking");
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Check if we found both source and destination
+                    if let Some(src) = r1_val {
+                        if let Some(dst) = r2_val {
+                            if debug_cfg {
+                                eprintln!("    Found LDM/STM loop at 0x{:08X}: src=0x{:08X}, dst=0x{:08X}", 0x08000000 + i as u32, src, dst);
+                            }
+                            // Check if destination is in IWRAM
+                            if (IWRAM_START..IWRAM_END).contains(&dst) {
+                                // Check if source is in ROM
+                                if (0x08000000..0x0A000000).contains(&src) {
+                                    // Estimate copy size - look for where r3 is initialized
+                                    // For now, use a conservative estimate
+                                    let copy_size = 256; // Default estimate
+
+                                    self.iwram_alias_table.insert(dst, (src, copy_size));
+                                    if debug_cfg {
+                                        eprintln!(
+                                            "    IWRAM alias: ROM 0x{:08X} → IWRAM 0x{:08X} ({} bytes, LDM/STM loop)",
+                                            src, dst, copy_size
+                                        );
+                                    }
+                                } else if debug_cfg {
+                                    eprintln!(
+                                        "    REJECTED: LDM/STM src=0x{:08X} not in ROM range",
+                                        src
+                                    );
+                                }
+                            } else if debug_cfg {
+                                eprintln!(
+                                    "    REJECTED: LDM/STM dst=0x{:08X} not in IWRAM range",
+                                    dst
+                                );
+                            }
+                        } else if debug_cfg {
+                            eprintln!(
+                                "    REJECTED: LDM/STM at 0x{:08X} missing r2_val",
+                                0x08000000 + i as u32
+                            );
+                        }
+                    } else if debug_cfg {
+                        eprintln!(
+                            "    REJECTED: LDM/STM at 0x{:08X} missing r1_val",
+                            0x08000000 + i as u32
+                        );
+                    }
+                }
+            }
+        }
+
+        let entry_count = self.iwram_alias_table.len();
+        if debug_cfg {
+            eprintln!(
+                "  CFG: IWRAM alias table built with {} entries",
+                entry_count
+            );
+            if entry_count == 0 {
+                eprintln!("  CFG: ⚠️  NO ALIAS ENTRIES FOUND - copy sequence detector may not match ROM patterns");
+            }
+        }
+    }
+
     fn extract_branch_targets(
         &mut self,
         opcode: &str,
@@ -1965,7 +2724,49 @@ impl CfgBuilder {
                     } else {
                         self.bx_registers.insert(*rn);
                         if let Some(target) = self.register_tracker.get(*rn) {
-                            targets.push(target);
+                            // Check if target is in IWRAM range - resolve alias if available
+                            const IWRAM_START: u32 = 0x03000000;
+                            const IWRAM_END: u32 = 0x03008000;
+
+                            let debug_cfg =
+                                std::env::var("GBATOPY_DEBUG_CFG").unwrap_or_default() == "1";
+
+                            if (IWRAM_START..IWRAM_END).contains(&target) {
+                                // The alias entry maps the copy's destination *base* to its
+                                // ROM source, so resolve by range: any address inside the
+                                // copied block maps to src + offset. An exact match would miss
+                                // every branch except one to the block's first byte.
+                                let resolved = self.iwram_alias_table.iter().find_map(
+                                    |(dst, &(rom_src, size))| {
+                                        if *dst <= target && target < *dst + size as u32 {
+                                            Some(rom_src + (target - *dst))
+                                        } else {
+                                            None
+                                        }
+                                    },
+                                );
+                                if let Some(rom_addr) = resolved {
+                                    if debug_cfg {
+                                        eprintln!(
+                                            "  CFG: BX Rm → IWRAM 0x{:08X} resolved to ROM 0x{:08X}",
+                                            target, rom_addr
+                                        );
+                                    }
+                                    targets.push(rom_addr);
+                                } else {
+                                    // No alias covers this address; keep the IWRAM target
+                                    // (the BFS skips it via the decode_addr check).
+                                    if debug_cfg {
+                                        eprintln!(
+                                            "  CFG: ⚠️  BX Rm → IWRAM 0x{:08X} UNRESOLVED (no alias entry)",
+                                            target
+                                        );
+                                    }
+                                    targets.push(target);
+                                }
+                            } else {
+                                targets.push(target);
+                            }
                         }
                         // BLX Rm is a call — the return address (fallthrough)
                         // must be explored by the BFS.
@@ -1978,6 +2779,100 @@ impl CfgBuilder {
         }
 
         targets
+    }
+
+    /// Alias table for code copied into IWRAM/EWRAM at boot: destination -> (ROM
+    /// source, byte length). The runtime needs this to resolve an IWRAM/EWRAM PC back
+    /// to its ROM source before looking it up in the generated dispatch table; without
+    /// it every IWRAM PC falls through to the fallback interpreter.
+    pub fn get_iwram_aliases(&self) -> &HashMap<u32, (u32, usize)> {
+        &self.iwram_alias_table
+    }
+
+    /// Returns the subset of iwram_alias_table where code blocks are safe to redirect.
+    ///
+    /// A block is redirectable if NO instruction in the ROM range [src, src + size)
+    /// reads PC (r15) as a source operand. PC-relative instructions include:
+    /// - ADR / ADD Rd, PC, #imm / SUB Rd, PC, #imm (ARM ADR pseudo-instruction)
+    /// - LDR Rd, [PC, #imm] / LDRB / LDRH (literal pool loads)
+    /// - ADD Rd, Rd, PC / SUB Rd, Rd, PC (high-register forms with Rm == PC)
+    /// - Branch instructions (B, BL, BX, BLX, CBZ, CBNZ, and conditional variants)
+    /// - LDM/STM with PC in register list (when PC is a source, not destination)
+    ///
+    /// If an instruction cannot be decoded, the block is treated as NOT redirectable
+    /// (fail-closed safety). This is used by the runtime dispatch loop to decide
+    /// whether it's safe to resolve an IWRAM PC to its ROM source and call the
+    /// generated function instead of falling back to the interpreter.
+    pub fn get_redirectable_iwram_aliases(
+        &self,
+        rom: &[u8],
+        arm_decoder: &ArmDecoder,
+        thumb_decoder: &ThumbDecoder,
+    ) -> HashMap<u32, (u32, usize)> {
+        let mut redirectable = HashMap::new();
+
+        for (&dst, &(src, size)) in self.iwram_alias_table.iter() {
+            // Decode every instruction in the ROM range [src, src + size)
+            // and check if any reads PC (r15) as a source operand.
+            let mut is_redirectable = true;
+            let mut offset: usize = 0;
+            let size_usize = size;
+
+            while offset < size_usize && is_redirectable {
+                let rom_offset = (src - 0x08000000) as usize + offset;
+                if rom_offset + 4 > rom.len() {
+                    // Cannot decode: fail closed
+                    is_redirectable = false;
+                    break;
+                }
+
+                // Determine instruction size from the address alignment
+                // GBA code is either ARM (4-byte aligned) or Thumb (2-byte aligned)
+                let is_thumb = src & 1 != 0;
+                let instr_size: usize = if is_thumb { 2 } else { 4 };
+
+                if rom_offset + instr_size > rom.len() {
+                    is_redirectable = false;
+                    break;
+                }
+
+                // Decode the instruction
+                let addr = src + offset as u32;
+                let decoded = if is_thumb {
+                    let hw = u16::from_le_bytes([rom[rom_offset], rom[rom_offset + 1]]);
+                    let (op, operands, _) = thumb_decoder.decode(hw, addr);
+                    Some((op, operands))
+                } else {
+                    let word = u32::from_le_bytes([
+                        rom[rom_offset],
+                        rom[rom_offset + 1],
+                        rom[rom_offset + 2],
+                        rom[rom_offset + 3],
+                    ]);
+                    let (op, operands, _) = arm_decoder.decode(word, addr);
+                    Some((op, operands))
+                };
+
+                if let Some((op, operands)) = decoded {
+                    // Check if this instruction reads PC (r15) as a source operand
+                    // We check ALL operands for r15 references (not just the base register)
+                    if reads_r15_from_operands(&operands, &op) {
+                        is_redirectable = false;
+                    }
+                } else {
+                    // Decode failed: fail closed
+                    is_redirectable = false;
+                }
+
+                offset += instr_size;
+            }
+
+            if is_redirectable {
+                redirectable.insert(dst, (src, size));
+            }
+        }
+
+        redirectable
     }
 
     pub fn get_reachable_addresses(&self) -> &HashSet<u32> {
@@ -2039,8 +2934,8 @@ impl CfgBuilder {
             // positives on short ARM functions. Thumb mode now also uses
             // looks_like_data_safe to match the F140 ARM fix pattern.
             // Skip seed addresses from data heuristic — they are explicitly designated as code entry points
-            if !initial_seeds.contains(&addr) {
-                if is_data_address(
+            if !initial_seeds.contains(&addr)
+                && (is_data_address(
                     addr,
                     current_mode,
                     data_addresses,
@@ -2056,10 +2951,9 @@ impl CfgBuilder {
                             current_mode,
                             arm_decoder,
                             thumb_decoder,
-                        ))
-                {
-                    continue;
-                }
+                        )))
+            {
+                continue;
             }
 
             // Skip if already visited in own set or shared set
@@ -2242,6 +3136,81 @@ impl CfgBuilder {
             let targets =
                 self.extract_branch_targets(&opcode_str, &operands, addr, instr_width.into());
             self.track_register_values(&opcode_str, &operands, addr, current_mode, rom);
+
+            // Thumb jump-table detection: when we see ADD pc, Rn (the 4th instruction
+            // of the jump-table idiom), look backwards to detect the full pattern:
+            //   1. add  rX, pc        ; rX = table base
+            //   2. ldrb rX, [rX, #off] ; read index from table
+            //   3. lsls rX, rX, #1    ; *2
+            //   4. add  pc, rX        ; jump to base + 2*index (this instruction)
+            // Decode the table and add all case body targets. This discovers switch/case
+            // bodies that would otherwise fall through to the interpreter.
+            if current_mode == ArmMode::Thumb
+                && (opcode_str == "ADD" || opcode_str == "ADDS")
+                && operands.len() >= 3
+            {
+                // Check if this is ADD pc, Rn (destination is PC, source is a register)
+                // For format_5_hi_reg ADD, operands are [rd, rd, rs]
+                if let (Operand::Register(rd), Operand::Register(_rd2), Operand::Register(rn)) =
+                    (&operands[0], &operands[1], &operands[2])
+                {
+                    if *rd == 15 {
+                        // This is ADD pc, Rn - the 4th instruction of the jump-table idiom.
+                        // Look backwards to see if the previous 3 instructions match the pattern.
+                        eprintln!(
+                            "  CFG: jump-table check at 0x{:08X} (ADD pc, r{}), rom_offset={}",
+                            addr, *rn, rom_offset
+                        );
+                        let new_targets = discover_thumb_jump_table_backward(
+                            rom,
+                            addr,
+                            *rn,
+                            rom_offset,
+                            arm_decoder,
+                            thumb_decoder,
+                        );
+
+                        if !new_targets.is_empty() {
+                            eprintln!(
+                                "  CFG: discovered Thumb jump-table at 0x{:08X} (jump pc, r{}), {} case bodies",
+                                addr,
+                                *rn,
+                                new_targets.len()
+                            );
+                            // Mirror the indirect-target pattern (lines 749-750): enqueue targets
+                            // for a mini-BFS pass so they get added to instruction_addresses.
+                            let mut mini_queue: Vec<(u32, ArmMode)> = Vec::new();
+                            for target in new_targets {
+                                if self.branch_targets.insert(target) {
+                                    // New target discovered; enqueue for exploration with Thumb mode.
+                                    mini_queue.push((target, ArmMode::Thumb));
+                                }
+                            }
+                            // Run mini-BFS pass to collect instruction addresses.
+                            if !mini_queue.is_empty() {
+                                let mut mini_visited: HashSet<(u32, ArmMode)> = HashSet::new();
+                                const MINI_MAX_INSTRUCTIONS: usize = 200_000;
+                                let mini_count = self.bfs_pass(BfsPassCtx {
+                                    queue: &mut mini_queue,
+                                    own_visited: &mut mini_visited,
+                                    shared_visited: Some(own_visited),
+                                    data_addresses,
+                                    rom,
+                                    arm_decoder,
+                                    thumb_decoder,
+                                    max_instructions: MINI_MAX_INSTRUCTIONS,
+                                    label: "jump-table-mini",
+                                    report_progress: false,
+                                });
+                                eprintln!(
+                                    "  CFG: jump-table mini-pass complete, {} instructions visited",
+                                    mini_count
+                                );
+                            }
+                        }
+                    }
+                }
+            }
 
             // SWI CpuSet (0x0B) / CpuFastSet (0x0C): extract function pointers
             // from vtable data copied from ROM to EWRAM. C++ engines (Butano)
@@ -2737,8 +3706,8 @@ mod tests {
         let rom_bytes: [u8; 64] = {
             let mut arr = [0u8; 64];
             // Repeating pattern: 0x01020304
-            for i in 0..64 {
-                arr[i] = match i % 4 {
+            for (i, byte) in arr.iter_mut().enumerate() {
+                *byte = match i % 4 {
                     0 => 0x04,
                     1 => 0x03,
                     2 => 0x02,
@@ -2979,8 +3948,8 @@ mod tests {
         // Repeating 4-byte pattern
         let rom_bytes: [u8; 64] = {
             let mut arr = [0u8; 64];
-            for i in 0..64 {
-                arr[i] = (i % 4) as u8;
+            for (i, byte) in arr.iter_mut().enumerate() {
+                *byte = (i % 4) as u8;
             }
             arr
         };
@@ -3125,7 +4094,7 @@ mod tests {
         let rom_bytes: [u8; 80] = {
             let mut arr = [0u8; 80];
             for i in 0..40 {
-                arr[i * 2] = 0x00 + (i % 0x20) as u8;
+                arr[i * 2] = (i % 0x20) as u8;
                 arr[i * 2 + 1] = 0x20 + (i / 0x20) as u8;
             }
             arr

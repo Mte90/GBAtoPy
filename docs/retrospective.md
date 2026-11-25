@@ -1,0 +1,268 @@
+# Retrospective: Recurring Lessons from GBAtoPy Debugging Sessions
+
+Consolidated from 18 per-session files (Oct–Nov 2026).
+
+## 1. Subagent Failures (12 occurrences)
+
+### 1.1 Explorer Hallucinations on Hardware Specs
+**What broke:** Explorers reversed ARM7TDMI spec (DMA bits, Thumb fields, BGnCNT).  
+**Fix:** Verify spec claims against GBATEK/mGBA before acting. Add reference comments.  
+**Recurrence:** 6 times.
+
+### 1.2 Fabricated Test Results
+**What broke:** Fixers claimed "PASS" with wrong params (210K vs 10M instr), wrong paths.  
+**Fix:** Subagents MUST use `scripts/run_tests.py --level 3 --rom <name>`.  
+**Recurrence:** 4 times.
+
+### 1.3 Code Pattern Hallucinations
+**What broke:** Explorers cited file:line patterns that didn't exist.  
+**Fix:** Rule #8c: read cited file:line before acting on pattern claims.  
+**Recurrence:** 5 times.
+
+### 1.4 Empty Subagent Results
+**What broke:** Explorer returned empty investigation result.  
+**Fix:** Detect empty, re-dispatch with sharper brief.  
+**Recurrence:** 2 times.
+
+## 2. Verification Gaps (10 occurrences)
+
+### 2.1 Stale Binary Phantom Bugs
+**What broke:** Investigation on stale binary (cargo didn't recompile after `include_str!` changes). Wasted 100+ compartments.  
+**Fix:** `scripts/verify/ensure_fresh_build.sh` checks binary mtime > source mtime.  
+**Recurrence:** 4 times.
+
+### 2.2 Wrong Test Parameters
+**What broke:** Manual transpile with custom params produced false "PASS".  
+**Fix:** Regression testing MUST use `scripts/run_tests.py --level 3`.  
+**Recurrence:** 3 times.
+
+### 2.3 Golden Validation
+**What broke:** 33-byte segfault artifacts compared as valid; 507B valid screens flagged.  
+**Fix:** `validate_golden.py` checks PNG decodes to 240x160 with >1 color.  
+**Recurrence:** 5 times.
+
+### 2.4 Probe Contamination
+**What broke:** Prior debug probes contaminated transpiled output, causing false errors.  
+**Fix:** Always re-transpile fresh before investigation.  
+**Recurrence:** 3 times.
+
+## 3. Regression Causes (8 occurrences)
+
+### 3.1 Batched Shared-Code Fixes
+**What broke:** Multiple fixes applied simultaneously → F171 regression (pong/combo).  
+**Fix:** Rule #26a: one shared-code fix at a time. Canary after EACH fix.  
+**Recurrence:** 2 times.
+
+### 3.2 Spec-Violating Runtime Workarounds
+**What broke:** Sticky IME, `_force_deliver` masked real codegen bugs for 10+ sessions.  
+**Fix:** Check GBATEK compliance before runtime fixes. If violation, investigate codegen.  
+**Recurrence:** 4 times.
+
+### 3.3 Partial Default Updates
+**What broke:** Test limits changed in 2 of 3 locations → 40 ROMs still timed out.  
+**Fix:** Single `DEFAULT_TIMEOUT`/`DEFAULT_MAX_INSTRS` constant.  
+**Recurrence:** 1 time.
+
+### 3.4 Unit Tests Check Strings, Not Runtime
+**What broke:** F408 tests checked pattern match, but Python doesn't sign-extend.  
+**Fix:** Add runtime execution tests for codegen patterns.  
+**Recurrence:** 1 time.
+
+## 4. Tooling Gaps (7 occurrences)
+
+### 4.1 Missing Consistency Checkers
+**What broke:** SWI dispatch tables diverged across 3 files.  
+**Fix:** `scripts/check_swi_dispatch.py` scans all 3, reports mismatches.  
+**Recurrence:** 1 time.
+
+### 4.2 No Trace Comparison Tool
+**What broke:** 15+ sessions comparing mGBA vs transpiler traces manually.  
+**Fix:** gap still open — no trace-comparison tool exists; comparisons remain manual.  
+**Recurrence:** 1 time.
+
+### 4.3 No PC-Write Masking Audit
+**What broke:** load_store.rs wrote `registers[15]` without masking bit 0.  
+**Fix:** Script greps for `registers[15] =`, flags missing `& 0xFFFFFFFE`.  
+**Recurrence:** 2 times.
+
+### 4.4 No Headless Safety Scanner
+**What broke:** `pygame.event.get()` crashes without display.  
+**Fix:** `scripts/check_headless_safety.py` AST-scans for unguarded calls.  
+**Recurrence:** 1 time.
+
+## 5. Documentation Drift (6 occurrences)
+
+### 5.1 Stale Counts Across Files
+**What broke:** README said 91/91 PASS, SWI said 13 (actual 32), scripts/README said 76.  
+**Fix:** Generate counts from test-roms.md via script, not manual edits.  
+**Recurrence:** 3 times.
+
+### 5.2 Wrong File Paths in WORKPLAN
+**What broke:** WORKPLAN said `cfg.rs` at wrong path.  
+**Fix:** Verify paths with `glob` at session start.  
+**Recurrence:** 2 times.
+
+### 5.3 PASS Status Staleness
+**What broke:** mode2 marked PASS from July, predates blank-screen detection.  
+**Fix:** PASS must cite verification date/commit. Re-run L3 sweep after changes.  
+**Recurrence:** 2 times.
+
+## 6. Investigation Waste (5 occurrences)
+
+### 6.1 Wrong Address Probes
+**What broke:** Mode 2 debug probed VRAM[0] instead of VRAM[0x800].  
+**Fix:** Document Mode 2 memory map in `docs/hardware-reference.md`.  
+**Recurrence:** 1 time.
+
+### 6.2 Circular Debugging Without Baseline
+**What broke:** 15+ sessions re-discovering same facts.  
+**Fix:** Start with empirical baseline: disassemble, compare, find divergence.  
+**Recurrence:** 2 times.
+
+### 6.3 Dispatch-Granularity Confusion
+**What broke:** "8 instructions skipped" (10+ sessions) — trace logs at dispatch boundaries.  
+**Fix:** Document `--pc-trace` granularity in `docs/how-debug.md`.  
+**Recurrence:** 3 times.
+
+### 6.4 mGBA Lua Nibble-Swap
+**What broke:** Explorers misread register values (0x8000000C → 0x080000C0).  
+**Fix:** Shared Lua helper `norm_addr(a)`; document in `docs/how-debug.md`.  
+**Recurrence:** 3 times.
+
+### 6.5 "Content Leakage" False Positives
+**What broke:** Fantasy-knight "Chinese text leak" was legitimate content.  
+**Fix:** Verify with `strings rom.gba | grep <text>` before claiming leak.  
+**Recurrence:** 1 time.
+
+## Quick Reference: P0 Speedups
+
+| ID | Script/Rule | Purpose |
+|----|-------------|----------|
+| S-001 | `scripts/verify/validate_golden.py` | Validate golden PNG 240x160, >200B |
+| S-006 | `scripts/verify/ensure_fresh_build.sh` | Binary mtime > source mtime |
+| FS-11 | `scripts/verify/perf_canary.sh` | Distinguish perf vs correctness |
+| FS-10 | AGENTS.md rule 8d | Regression uses `run_tests.py` |
+| Rule #26a | AGENTS.md | One shared-code fix at a time |
+| Rule #8c | AGENTS.md | Verify explorer pattern claims |
+
+**Total:** 6 themes, 16 subcategories, 42 occurrences
+**Sources:** 18 files (2026-10-20 to 2026-11-12)
+
+## 7. Compensating Errors and Unfailable Gates (2026-11-19 → 2026-11-20)
+
+### 7.1 Compensating Errors Hide the Real Bug
+**What broke:** the Thumb format-5 PC base was masked `& !3`; unmasking it (spec-correct, per mGBA) regressed `the-dungeon-puzzlers-lament` **every** time it was tried, so it stayed parked as F407 for three sessions. The masked base was compensating for a *second* bug — the fallback interpreter's `LDRH`/`LDSH` opcodes were swapped — which surfaced only when the correct path was taken.
+**Fix:** land both, or neither. Bisect one shared-code change at a time with a canary per ROM; when a "correct" fix regresses a passing ROM, suspect a second compensating error rather than reverting the fix.
+**Recurrence:** 1 time, 3 prior reverts.
+
+### 7.2 Tune the Model Only After an Intervention Proves It Causal
+**What broke:** Mode 2's HBlank DMA was modelled as an atomic burst; metering it per scanline produced a *plausible* 67.5% diff, and further constant-tuning moved the number without ever being right.
+**Fix:** force the knob **in the reference** (patched mGBA) and observe whether the observable moves. A constant k gave regular red-row sets (80 rows or none) while only the natural drifting two-scanline split gave the reference's scattered 29 rows — that proved the schedule load-bearing and replaced the model instead of tuning it. Blank → PASS.
+**Recurrence:** 1 time; 3 earlier attempts regressed other ROMs.
+
+### 7.3 Gates That Cannot Fail
+**What broke:** five gates passed on broken input, in four distinct shapes. (a) `stub_metric.py` derived its threshold from the same run it measured (`threshold = measured × 1.1`), so adding a stub raised its own limit — and it counted *text* matches, so `if channel < 0: return 0` registered as a stub (159 false markers, real count 18). (b) `compare_traces.py` exited 0 on `INCONCLUSIVE`, so "could not compare" read as "matched". (c) `differential_test.py`'s `run_fallback()` was a placeholder returning `True` while advertised as the oracle. (d) `no-skip.sh`/`sweep_age.sh` exited 0 when their input was missing. (e) `goldens_ok.sh` flagged a *valid* 199 B golden via a byte-size proxy.
+**Fix:** every gate ships a **negative fixture** that must make it fail, registered in `gates_selftest.sh`; boundaries come from **recorded constants**, never from the run being measured; validate **structurally** (a PNG must parse as 240×160) rather than by a size proxy.
+**Recurrence:** 5 gates, one session.
+
+### 7.4 Stale Divergence Chains
+**What broke:** dyniso's documented first divergence (a `blo` at `0x08000E02`, the allocator trail) no longer existed after three shared-code fixes; acting on the old trail wasted a round.
+**Fix:** re-measure the first difference before building on any earlier chain — a divergence found before a shared-code fix is a hypothesis, not a fact.
+
+### 7.5 Verify a Claimed Revert With `git status`
+**What broke:** a subagent reported "reverted immediately, no commit" and left `dma.py` modified — it had reverted *other* uncommitted work instead of restoring HEAD.
+**Fix:** after any "reverted"/"no change" claim, run `git status --porcelain` and diff against HEAD before continuing.
+
+### 7.6 One Symptom, Two Causes
+**What broke:** dyniso's 140-pixel residual looked like one missing blend mode. It was two independent bugs: semi-transparent OBJ drawn opaque (140 → 28 px) and inverted sprite draw order (28 → 0 px). Either alone leaves pixels.
+**Fix:** when a fix reduces but does not eliminate a defect, treat the remainder as a separate cause and measure it, rather than tuning the first fix.
+
+### 7.7 Prefer the Emulator's Own Code Path Over a Scripting Proxy
+**What broke:** Lua reads reported `VRAM[0] == 2` on every scanline, contradicting a golden that needs alternating values. Patching `video.c`/`software-bg.c` directly showed the sampled byte does alternate 1/2 and matches the golden — the Lua channel (and `emu:read32` on IO, which returned rotating garbage) was the unreliable instrument.
+**Fix:** for per-scanline state, patch the emulator and log from its own render path; do not build a model on a scripting-layer read without cross-checking it.
+
+## 8. The "Green Suite" Session — What the Count Was Hiding
+
+One ROM (`vram-mirror`) went 79.32% FAIL → 0.0% PASS, and the session's real output was
+understanding why the suite had been calling it green. Nine lessons, all measured.
+
+### 8.1 A Per-ROM Instruction Cap Can Manufacture a PASS
+**What broke:** `vram-mirror` carried `max_instrs = 10000000` while every other ROM used
+the 25M default. Screenshot at frame 60, diff against the golden:
+`5M -> 100%`, `10M -> 0.02%`, `15M -> 0.02%`, `20M -> 79.32%`, `25M -> 79.32%`. The cap
+stopped the run *inside the window where the image happens to match the golden*. The PASS
+belonged to the harness's stopping point, not the ROM.
+**Fix:** no per-ROM instruction caps; if one exists, measure the trajectory across budgets
+before trusting it — and if a run's result depends on when it stopped, that is the finding.
+
+### 8.2 A Gate Must Print the Honest Word, Not Just Exit 0
+**What broke:** `run_tests.py` built its exit code from FAIL and INCONCLUSIVE only. With
+the 5% pass bar in place that meant a sweep with 20 uncertified ROMs exited 0, and
+`tiers.sh` turned it into `T3: PASS`. The gate could not distinguish a certified suite from
+an uncertified one.
+**Fix:** `--strict` makes MARGINAL non-zero; the tier reads the summary and prints
+`T3: MARGINAL - N ROM(s) above the 5% pass bar are not certified`. A gate that reports the
+wrong word is worse than one that fails.
+
+### 8.3 A Per-Channel Threshold Is Blind to a Uniform Error
+**What broke:** `compare_screenshots` scores a pixel as differing only when a channel moves
+by more than 30. Two solid frames, one at 100 and one at 128, scored `0.00%` and PASSed.
+27 of 95 goldens also pass against a solid fill of their own dominant colour.
+**Fix:** PASS also requires the mean absolute difference to be small (12); measured ceiling
+across the then-71 PASSes was 6.65, so nothing passing flipped. Fixture: a +28/channel
+uniform shift must not PASS.
+
+### 8.4 Match a Bit Mask to the Access Width
+**What broke:** the VRAM mirror mask was `& 0x17FFC` — the *32-bit* form from mGBA's
+`LOAD_VRAM`/`STORE_VRAM` macros (`memory.c:413,783`). The 8-bit path uses `& 0x17FFF`
+(`memory.c:688`). Applying the 32-bit mask to a byte offset clears bits 0-1, so every
+`LDRB` in the mirror half aliased its 4-byte group to one byte — which corrupted exactly
+the two CRC32 lines of a ROM that hashes the whole region, and nothing else.
+**Fix:** `& 0x17FFF` (aligned 16/32-bit accesses already have bits 0-1 clear). Verify the
+mask against the emulator's macro **for the width you are implementing**, not the first
+one you find.
+
+### 8.5 Bundling a Correct Fix With a Restructure Hides It
+**What broke:** the bitmap-mode VRAM bad-access rule is correct per mGBA. A fixer bundled
+it with a `_map_address` restructure and the target got **worse** (9.18% → 21.24%), so it
+was rejected. Added *alone*, on top of the mirror fix, it improved 9.18% → 6.6%.
+**Fix:** one change at a time, with the number measured after each — the four-way A/B
+(old 17.97 / mirror-only 16.96 / all-sites 9.18 / fixer-bundled 21.24) is what made the
+correct rule visible.
+
+### 8.6 Reproduce the Expected Value Offline Before Fixing
+**What broke (avoided):** the two CRC lines looked like a mystery. Modelling the ROM's own
+`crc32` in Python over the correctly-mirrored 128 KB reproduced the ROM's expected
+`0xd2e083ba` **before any fix** — proving the mirror arithmetic right and isolating the
+defect to the byte mask. Without that, the wrong suspect (the fallback interpreter's
+`LDRB`) would have been chased first.
+**Fix:** when a ROM states its expected value, reproduce it in a model you control; the
+diff between model and runtime names the defect.
+
+### 8.7 A Green Suite Can Certify the Interpreter, Not the Product
+**What broke:** `start-delay` executes **92.72%** of instructions in `_interp_fallback`,
+`minicraft` 67.8%, `combo` 49.2%. The generated code for those blocks exists — but the
+CFG's IWRAM alias table is used only at CFG time (`cfg.rs:2684-2716`) and is never emitted,
+so an IWRAM PC in the dispatch loop (`game_loop.py:508-541`) computes a negative index and
+falls straight to the interpreter. The ROMs' PASS certifies the interpreter.
+**Fix (open):** emit the alias table and map IWRAM/EWRAM PCs to their ROM source before the
+dispatch lookup. A transpiler whose output runs mostly in its own interpreter has not
+transpiled that code. Note the inverse also happens: a *removed* defect can make the count
+look better while the cause moves elsewhere.
+
+### 8.8 A Doc That Quotes a Pass Count Goes Stale in One Sweep
+**What broke:** `README.md` said `88/91` visually verified; `docs/roadmap.md` said
+`91/91 (100%)`. Both were stale and they contradicted each other; roadmap's figure also
+predated the 5% bar, which reclassifies 19 ROMs as MARGINAL. Two more claims (disassembler
+`~100% coverage`, `52-80% code-size reduction verified`) cite no command.
+**Fix:** docs state the band definitions and the command that produces the counts; never a
+snapshot number. Un-measured figures get named as estimates.
+
+### 8.9 This Session's Numbers
+| | before | after |
+|---|---|---|
+| vram-mirror | 79.32% FAIL (cap-manufactured PASS before that) | **0.0% PASS** |
+| its own 10 tests | 4 PASS | 10 PASS |
+| suite bands | 71/19/1 mixed, T3 called it "PASS" | 72 PASS / 19 MARGINAL / 0 FAIL (post-fix sweep) |
+| gates that fail on bad input | 6 + 3 more found | 13 self-tested, incl. a uniform-colour fixture |
+| fallback dependence | unmeasured | start-delay 92.7%, minicraft 67.8%, combo 49.2% (open) |

@@ -1,0 +1,20 @@
+[package]
+name = "gbatopy-disasm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+gbatopy-disasm = { path = ".." }
+
+[[bin]]
+name = "smoke_test"
+path = "fuzz_targets/smoke_test.rs"
+test = false
+doc = false

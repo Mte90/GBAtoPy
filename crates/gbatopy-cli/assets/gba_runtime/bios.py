@@ -513,8 +513,20 @@ class BIOS:
     # Sound driver SWI handlers (0x19-0x1F, 0x28)
     # These are stubs/no-ops since pygame.mixer handles actual audio
     
+    def swi_sound_bias(self, level: int, delay: int = 0):
+        """SoundBias (SWI 0x19): set the sound bias level.
+
+        GBATEK: R0 = bias level (0..0x1FF), R1 = delay in VBlanks. Writes
+        SOUNDBIAS (0x04000088) as (level << 1) | 0x8000.
+
+        mGBA's HLE BIOS treats this as a stub ("SoundBias is mostly meaningless here",
+        bios.c). A real write is harmless and matches the register's documented effect,
+        so model the write rather than the stub.
+        """
+        self.memory.write_u16(0x04000088, ((level & 0x1FF) << 1) | 0x8000)
+
     def swi_sound_driver_init(self, work_area_ptr: int):
-        """SoundDriverInit (SWI 0x19): Initialize sound driver.
+        """SoundDriverInit (SWI 0x1A): Initialize sound driver.
         
         Input: R0 = sound work area pointer
         No return value.
@@ -523,43 +535,72 @@ class BIOS:
         self._sound_work_area = work_area_ptr
 
     def swi_sound_driver_mode(self, mode: int):
-        """SoundDriverMode (SWI 0x1A): Set sound driver mode.
-        
-        Input: R0 = mode flags
+        """SoundDriverMode (SWI 0x1B): Set sound driver mode.
+
+        GBATEK: SoundDriverMode sets the sound driver mode flags.
+        Input: R0 = mode flags (bits control various sound driver behaviors)
         No return value.
+
+        mGBA does not implement SoundDriverMode; its HLE BIOS reports it as a stub
+        (bios.c, "Stub software interrupt"). pygame.mixer handles output.
+        This is a driver-internal state update; no direct pygame equivalent.
         """
-        # Store mode for later use
+        # Store mode for driver state tracking (GBATEK: sets _soundMode)
         self._sound_mode = mode
 
     def swi_sound_driver_main(self):
-        """SoundDriverMain (SWI 0x1B): Main sound driver processing.
-        
-        No input/return. Called each frame to process sound.
-        pygame.mixer handles actual audio mixing.
+        """SoundDriverMain (SWI 0x1C): Main sound driver processing.
+
+        GBATEK: SoundDriverMain is called each frame to process sound.
+        No input/return.
+
+        mGBA does not implement SoundDriverMain; its HLE BIOS reports it as a stub.
+        The former text cited,
+        calls sound mixing functions. On GBA hardware this mixes the
+        square/wave/noise channels and FIFO data.
+
+        Note: pygame.mixer handles actual audio mixing in get_sample().
+        This is a documented no-op for the transpiled output.
         """
-        # Minimal processing - pygame handles actual mixing
-        pass
+        # Documented no-op: pygame.mixer handles actual mixing in APU.get_sample()
+        # mGBA reference: updates sound buffers and calls mixing functions
 
     def swi_sound_driver_vsync(self):
-        """SoundDriverVSync (SWI 0x1C): VBlank sound processing.
-        
-        No input/return. Called on VBlank to update sound.
-        pygame.mixer handles actual audio.
+        """SoundDriverVSync (SWI 0x1D): VBlank sound processing.
+
+        GBATEK: SoundDriverVSync is called on VBlank to update sound.
+        No input/return.
+
+        mGBA does not implement SoundDriverVSync; its HLE BIOS reports it as a stub.
+        The former text cited,
+        updates frame sequencer. Called at 59.7275 Hz (GBA VBlank rate).
+
+        Note: pygame.mixer runs asynchronously; no VBlank sync needed.
+        This is a documented no-op for the transpiled output.
         """
-        # Called on VBlank - pygame handles audio
-        pass
+        # Documented no-op: pygame.mixer runs asynchronously, no VBlank sync needed
+        # mGBA reference: syncs sound with VBlank, updates frame sequencer
 
     def swi_sound_channel_clear(self):
-        """SoundChannelClear (SWI 0x1D): Clear all sound channels.
-        
-        No input/return. Clears all sound channels.
-        No-op since we use pygame.
+        """SoundChannelClear (SWI 0x1E): Clear all sound channels.
+
+        GBATEK: SoundChannelClear disables all sound channels and clears
+        their state. No input/return.
+
+        mGBA does not implement SoundChannelClear; its HLE BIOS reports it as a stub.
+        The former text cited,
+        control registers to 0, disabling all channels.
+
+        Implementation: documented no-op. The APU object is not reachable from BIOS,
+        so the channel state this call would clear is owned by pygame.mixer and is
+        already stopped when a ROM stops its channels. Clearing `_sound_work_area`
+        here would be wrong: the reference disables channels, it does not discard the
+        work-area pointer that SoundDriverInit stored.
         """
-        # No-op - pygame manages channels
         pass
 
     def swi_midi_key_to_freq(self, voice_ptr: int, key_fixed: int) -> int:
-        """MidiKey2Freq (SWI 0x1E): Convert MIDI key to frequency.
+        """MidiKey2Freq (SWI 0x1F): Convert MIDI key to frequency.
         
         Input: R0 = voice pointer (unused for math)
                R1 = MIDI key number in 8.8 fixed-point format
@@ -576,17 +617,6 @@ class BIOS:
         
         # Return as fixed-point (multiply by 256 for 8.8 format)
         return int(freq * 256) & 0xFFFFFFFF
-
-    def swi_sound_variable_set(self, command: int, value: int):
-        """SoundVariableSet (SWI 0x1F): Set sound driver variable.
-        
-        Input: R0 = command/var index
-               R1 = value to set
-        No return value.
-        """
-        # Store variable for potential use
-        # pygame mixer handles actual audio output
-        pass
 
     def swi_sound_driver_vsync_off(self):
         """SoundDriverVSyncOff (SWI 0x28): Disable VBlank sound processing.

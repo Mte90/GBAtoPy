@@ -283,7 +283,13 @@ class RTC:
         return days[month - 1]
     
     def update_time(self):
-        """Update RTC time based on elapsed real time."""
+        """Update RTC time based on elapsed real time.
+
+        STATUS1 bit 3 stops the oscillator: while it is set, the clock must not
+        advance (and must not resync from the system clock).
+        """
+        if self.status1 & self.STATUS1_STOP:
+            return
         if self.base_timestamp == 0.0:
             # First call - initialize
             self.base_timestamp = time.time()
@@ -352,7 +358,7 @@ class RTC:
         """Apply written status register value."""
         if len(self.write_buffer) >= 1:
             status = self.write_buffer[0]
-            # STOP bit stored in status1 (time progression not implemented)
+            # STOP bit stored in status1; update_time() honours it by freezing the clock
             self.status1 = status
             
             # Handle RESET bit (bit 4)

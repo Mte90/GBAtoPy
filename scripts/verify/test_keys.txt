@@ -1,0 +1,27 @@
+# Example key sequence for input verification
+# Format: frame: button1,button2,...
+#
+# Valid buttons: A, B, START, SELECT, UP, DOWN, LEFT, RIGHT, R, L
+# (none) or empty = all keys released
+#
+# Frame numbers are 1-indexed: frame 1 = first rendered frame.
+# The frame hook fires after the frame is rendered.
+#
+# This example tests basic button sequences:
+# - Frame 1: Press START
+# - Frame 6: Release all
+# - Frame 11: Press A
+# - Frame 16: Release all
+# - Frame 21: Press A and B together
+# - Frame 26: Release all
+# - Frame 31: Press UP
+# - Frame 36: Release all
+
+1: START
+6: (none)
+11: A
+16: (none)
+21: A,B
+26: (none)
+31: UP
+36: (none)
