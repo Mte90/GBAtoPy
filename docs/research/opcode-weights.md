@@ -178,7 +178,7 @@ static void _ARMInstruction##NAME(struct ARMCore* cpu, uint32_t opcode) {
 ```
 
   with `ARM_PREFETCH_CYCLES = 1 + cpu->memory.activeSeqCycles32`
-  (mgba/include/mgba/internal/arm/isa-inlines.h:13). So the base cost of every executed ARM
+  (mgba/include/mgba/internal/arm/isa-arm.h:13). So the base cost of every executed ARM
   instruction is **1 + the sequential wait state of the code region**.
 - Every Thumb instruction wrapper is `DEFINE_INSTRUCTION_THUMB`
   (mgba/src/arm/isa-thumb.c:58-63) with base `THUMB_PREFETCH_CYCLES =
@@ -189,10 +189,8 @@ static void _ARMInstruction##NAME(struct ARMCore* cpu, uint32_t opcode) {
 Base tables, before WAITCNT adjustment (mgba/src/gba/memory.c:35-40):
 
 ```c
-static const char GBA_BASE_WAITSTATES[] = { 0, 0, 2, 2, 0, 0, 0, 0,
-                                            7, 5, 3, 1, 5, 3, 1 };   // line 35
-static const char GBA_BASE_WAITSTATES_SEQ[] = { 0, 0, 1, 1, 0, 0, 0, 0,
-                                                5, 3, 1, 0, 3, 1, 0 }; // line 37
+static const char GBA_BASE_WAITSTATES[] = { 0, 0, 2, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4 };   // line 35
+static const char GBA_BASE_WAITSTATES_SEQ[] = { 0, 0, 2, 0, 0, 0, 0, 0, 2, 2, 4, 4, 8, 8, 4 }; // line 37
 static const char GBA_ROM_WAITSTATES[] = { 4, 3, 2, 8 };              // line 39
 static const char GBA_ROM_WAITSTATES_SEQ[] = { 2, 1, 4, 1, 8, 1 };    // line 40
 ```
@@ -200,8 +198,7 @@ static const char GBA_ROM_WAITSTATES_SEQ[] = { 2, 1, 4, 1, 8, 1 };    // line 40
 Region enum (mgba/include/mgba/internal/gba/memory.h:24-38): BIOS(0x00), EWRAM
 (0x02000000, memory.h:24,43), IWRAM (0x03000000), IO (0x04000000),
 PALETTE_RAM (0x05000000), VRAM (0x06000000), OAM (0x07000000), ROM0/1/2
-(0x08000000...), SRAM (0x0E000000). `BASE_OFFSET` indexes by
-`address >> 16`, so the arrays have 256 entries
+(0x08000000...), SRAM (0x0E000000). `BASE_OFFSET` = 24 (memory.h:82); `address >> 24` indexes 16 bank slots
 (`struct GBAMemory`, memory.h:102; `waitstatesSeq32[256]`...:119-122,
 `activeRegion` :123, `prefetch` :124, `lastPrefetchedPc` :125).
 
@@ -229,12 +226,12 @@ Concrete table at reset defaults (WAITCNT=0, EWRAM=0x0D00):
 
 | Region | nonseq32 | seq32 | nonseq16 | seq16 |
 |---|---|---|---|---|
-| BIOS | 7 | 5 | 3 | 1 |
+| BIOS | 0 | 0 | 0 | 0 |
 | EWRAM | 5 | 5 | 2 | 2 |
 | IWRAM | 0 | 0 | 0 | 0 |
 | IO / Palette / VRAM / OAM | 0 | 0 | 0 | 0 |
 | ROM0 | 7 | 5 | 4 | 2 |
-| ROM1..ROM2 (ws=0,seq=0) | 7 | 5 | 4 | 2 |
+| ROM1..ROM2 (ws=0,seq=0) | 6 | 3 | 4 | 1 |
 | SRAM | 7 | 5 | 4 | 2 |
 
 (Rom bank0 nonseq = GBA_ROM_WAITSTATES[0] = 4, seq = GBA_ROM_WAITSTATES_SEQ[0] = 2;
@@ -267,40 +264,36 @@ adds 1; from EWRAM adds 5 + 1 = 6.
 `GBAMemoryStall` (memory.c:1779-1821) absorbs access waits into the *prefetch
 queue* when the code itself is in a waiting region:
 
-- Code in RAM/IO/palette/VRAM/OAM (address < ROM0) with the prefetch engine
-  enabled: a sub-16-cycle wait is fully absorbed (memory.c:1780-1801) — the CPU
-  "waits" by doing the memory access during the next-instruction fetch.
-  Concretely: it remembers `lastPrefetchedPc` (memory.c:1800) so the *next*
-  instruction's fetch reuses the buffer.
 - Code in ROM: waits longer than the next fetch's wait state are partially
   absorbed (memory.c:1802-1817): `wait -= activeSeqCycles32` after one
   refill cycle.
-- Prefetch disabled (WAITCNT bit 14): pass-through, no absorption
-  (memory.c:1780-1801).
+- Code in RAM/IO/palette/VRAM/OAM (address < ROM0) with the prefetch engine
+  enabled: GBAMemoryStall passes `wait` through unchanged (memory.c:1783-1785) —
+  no absorption applies. Prefetch disabled (WAITCNT bit 14): also pass-through
+  (memory.c:1783).
 
 This is why mGBA's *effective* cost of a ROM load with code in ROM is lower than
-the raw table: the stall eats the overlap. For IWRAM code it eats everything
-under 16 cycles, so IWRAM-code LDRs from IWRAM/EWRAM/VRAM are effectively
-**free beyond the 1-cycle instruction base** (the access happens during the
-fetch). GBAtoPy's IWRAM codegen budget should reflect this.
+the raw table: the stall eats the overlap. For IWRAM-code LDRs from IWRAM/EWRAM/VRAM,
+GBAMemoryStall returns the full wait (memory.c:1783-1785): LDR 3 / STR 2 / LDM n+2 / STM n+1.
+GBAtoPy's IWRAM codegen budget should reflect this.
 
 ### 5.5 PC-write penalty (branches, LDR/STR pc, MOV pc)
 
 When an instruction redirects PC, mGBA charges the *target* region's fetch cost,
 because the prefetch queue is invalidated:
 
-- `ARMWritePC` (isa-inlines.h:73-80): `setActiveRegion` on the target
+- `ARMWritePC` (mgba/include/mgba/internal/arm/isa-arm.h:73-80): `setActiveRegion` on the target
   (line 75), primes `prefetch[0]`/`prefetch[1]` from the new PC (76-79), and
   returns `2 + activeNonseqCycles32 + activeSeqCycles32` (line 80).
-- `ThumbWritePC` (isa-inlines.h:85-90): same with 16-bit waits, returns
+- `ThumbWritePC` (mgba/include/mgba/internal/arm/isa-arm.h:85-90): same with 16-bit waits, returns
   `2 + activeNonseqCycles16 + activeSeqCycles16` (line 90).
 
 At reset defaults: PC→IWRAM costs 2 (ARM) / 2 (Thumb); PC→EWRAM costs 12 (ARM) /
-6 (Thumb); PC→ROM0 costs 12 (ARM) / 6 (Thumb).
+6 (Thumb); PC→ROM0 costs 14 (ARM: 2+7+5) / 8 (Thumb: 2+4+2).
 
 ### 5.6 Per-instruction costs in ARM state (this checkout)
 
-Base = `ARM_PREFETCH_CYCLES` = 1 + activeSeqCycles32 (isa-inlines.h:13;
+Base = `ARM_PREFETCH_CYCLES` = 1 + activeSeqCycles32 (mgba/include/mgba/internal/arm/isa-arm.h:13;
 isa-arm.c:280). "IWRAM code" column = code in IWRAM (base 1); "ROM code" =
 code in ROM0 (base 6).
 
@@ -318,7 +311,7 @@ code in ROM0 (base 6).
 | B (branch) | + ARMWritePC(target) | + ARMWritePC(target) | isa-arm.c:632-636 |
 | BL (branch with link) | + ARMWritePC(target) | + ARMWritePC(target) | isa-arm.c:638-643 |
 | BX (branch & exchange) | + ARMWritePC(target) | + ARMWritePC(target) | isa-arm.c:644-649 |
-| MUL / MLA | + ARM_WAIT_SMUL(rm): 0–4 cycles = count of zero bytes in the upper half of rm, run through GBAMemoryStall | same | isa-arm.c:523-524; ARM_WAIT_SMUL isa-inlines.h:69-70; stall memory.c:1779-1821 |
+| MUL / MLA | + ARM_WAIT_SMUL(rs): 1–4 cycles (multiplier register `rs`, never 0) | same | isa-arm.c:329; ARM_WAIT_SMUL mgba/include/mgba/internal/arm/isa-arm.h:69-70; stall memory.c:1779-1821 |
 | SWP / SWPB | + load/store round-trip waits | same | isa-arm.c:612-626 |
 | MRS / MRSR | 0 | 0 | isa-arm.c:737-743 |
 | MSR / MSRRI | 0 (refetches the next instruction on mode change) | 0 | isa-arm.c:704-727 (refetch at 720-727) |
@@ -347,8 +340,8 @@ Base = `THUMB_PREFETCH_CYCLES` = 1 + activeSeqCycles16 (isa-thumb.c:50).
 | LDMIA (Thumb) | + n×(load wait +1) + 1 tail + (N−S) [+ ThumbWritePC if PC] | isa-thumb.c:303-314 (LDMIA instance → memory.loadMultiple); GBALoadMultiple memory.c:1484-1566 |
 | STMIA (PUSH) | + n×(store wait +1), no tail + (N−S) [+16 if PC] | isa-thumb.c:316-322 (STMIA instance); GBAStoreMultiple memory.c:1605-1684 |
 | B (branch) | + ThumbWritePC(target) when taken | isa-thumb.c:387-390 |
-| Bx (conditional branch) | + ThumbWritePC(target) when taken; fetch-only when not taken | isa-thumb.c:324-330 (DEFINE_CONDITIONAL_BRANCH_THUMB adds ThumbWritePC only inside the taken branch) |
-| BX (BX LR) | + ThumbWritePC(target) | isa-thumb.c:392-393 (BX instance) |
+| Bx (conditional branch) | + ThumbWritePC(target) when taken; fetch-only when not taken | isa-thumb.c:333-341 (DEFINE_CONDITIONAL_BRANCH_THUMB adds ThumbWritePC only inside the taken branch) |
+| BX (BX LR) | + ThumbWritePC(target) | isa-thumb.c:403-405 (BX instance) |
 | BL1/BL2 (branch with link) | + ThumbWritePC(target) on the final half | isa-thumb.c:392-401 (BL1/BL2) |
 | MUL (Thumb) | + ARM_WAIT_SMUL(rm) (0–4) + (N−S of code region) | isa-thumb.c:235 |
 | SWI (16-bit) | 0 | isa-thumb.c:413 |
@@ -384,15 +377,15 @@ defaults), prefetch enabled. Base instruction cost = 1 (IWRAM code).
 
 | Sequence | mGBA cycles (IWRAM code/data) | TRM ideal (code S=0? use region tables) |
 |---|---|---|
-| `LDR r0,[r1]` (IWRAM data) | 1 + 2, absorbed by GBAMemoryStall → effectively **1** | 1S+1N+1I, N=I=0 for IWRAM → 1S |
+| `LDR r0,[r1]` (IWRAM data) | 1 + 2 = **3** (GBAMemoryStall passes through for RAM code) | 1S+1N+1I, N=I=0 for IWRAM → 1S |
 | `ADD r0,r0,#4` | **1** | S |
-| `STR r0,[r1]` (IWRAM data) | 1 + 1, absorbed → effectively **1** | 1N → 0 extra on IWRAM |
-| **LDR+ADD+STR** (the IWRAM copy pattern) | **3** | ~3S |
-| `LDMIA r0!, {r1-r4}` (4 words, IWRAM data) | 1 + (0+1)×4 + 1 tail, absorbed → effectively **1** | (n−1)S+1N+1I = 3S+1N+1I |
-| `STMIA r0!, {r1-r4}` (4 words) | 1 + (0+1)×4, absorbed → effectively **1** | nN = 4N |
+| `STR r0,[r1]` (IWRAM data) | 1 + 1 = **2** | 1N → 0 extra on IWRAM |
+| **LDR+ADD+STR** (the IWRAM copy pattern) | **6** | ~3S |
+| `LDMIA r0!, {r1-r4}` (4 words, IWRAM data) | 1 + (0+1)×4 + 1 tail = **6** | (n−1)S+1N+1I = 3S+1N+1I |
+| `STMIA r0!, {r1-r4}` (4 words) | 1 + (0+1)×4 = **5** | nN = 4N |
 | `B +4` (taken, IWRAM target) | 1 + 2 (ARMWritePC IWRAM) = **3** | 1S+1N |
 | `MOV pc, lr` (IWRAM) | 1 + 2 = **3** | 1S+1N+4S |
-| `MUL r0,r1,r2` (r2 < 0x10000) | 1 + 0 = **1** (zero upper limb) | 1S+1I |
+| `MUL r0,r1,r2` (r2 < 0x10000) | 1 + 1 = **2** (minimum 1) | 1S+1I |
 | `MUL r0,r1,r2` (r2 full 32-bit) | 1 + up to 4 = **≤5** | 1S+4I |
 
 For code in ROM0 (base 6): the same sequences add 5 to the instruction base
@@ -421,10 +414,10 @@ docs/runtime-architecture.md).
 3. **Table for the IWRAM codegen path** (the common case):
    - ALU/PSR/SWI: 1
    - LDR/STR (any size, IWRAM/EWRAM/VRAM data): 1 (absorbed)
-   - LDM/STM (n words, RAM data): 1 + n (per-word +1 is NOT absorbed)
+   - LDM/STM (n words, RAM data): STM = 1+n, LDM = 2+n (LDM tail)
    - B/BL/BX/MOV-pc to IWRAM: 3
-   - B/BL/BX/MOV-pc to ROM: 12 (ARM) / 6 (Thumb)
-   - MUL: 1 + popcount-style limb penalty (0-4)
+   - B/BL/BX/MOV-pc to ROM: 15 (ARM) / 9 (Thumb) (full instruction cost, IWRAM code: 1 + WritePC(ROM0))
+   - MUL: 1 + (1-4) limb penalty (never 0)
 4. **Do not copy GBATEK's 1995 table** without a "GBATEK (1995)" label; it
    disagrees with both the TRM and mGBA on LDM/B/BL (see §4).
 5. **If a flat per-opcode table is unavoidable** (e.g. for the peephole
@@ -438,7 +431,7 @@ docs/runtime-architecture.md).
   - `mgba/src/arm/isa-arm.c` — ARM instruction definitions (278-780)
   - `mgba/src/arm/isa-thumb.c` — Thumb instruction definitions (50-413)
   - `mgba/src/arm/arm.c` — ARMStep/ThumbStep dispatch (201-254)
-  - `mgba/include/mgba/internal/arm/isa-inlines.h` — ARM_PREFETCH_CYCLES (13), ARM_WAIT_UMUL
+  - `mgba/include/mgba/internal/arm/isa-arm.h` — ARM_PREFETCH_CYCLES (13), ARM_WAIT_UMUL
     (55-68), ARM_WAIT_SMUL (69-70), ARMWritePC (73-80), ThumbWritePC (85-90)
   - `mgba/src/gba/memory.c` — wait-state tables (35-40), GBALoad32/16/8
     (476/535/650), GBAStore32/16/8 (825/877/1022), GBALoadMultiple (1484),

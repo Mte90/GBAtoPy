@@ -1,7 +1,7 @@
 # GBAtoPy
 
 [![License](https://img.shields.io/badge/License-MIT%20v1-blue.svg)](https://spdx.org/licenses/MIT.html#licenseText)
-[![Tests](https://img.shields.io/badge/tests-88%2F91%20PASS-brightgreen.svg)](docs/reference/test-roms.md)
+[![Tests](https://img.shields.io/badge/tests-72%20PASS%20%C2%B7%2019%20MARGINAL%20%C2%B7%200%20FAIL-yellowgreen.svg)](docs/reference/test-roms.md)
 [![Status](https://img.shields.io/badge/status-In%20Development-yellow.svg)](docs/roadmap.md)
 
 GBAtoPy is a **transpiler** (a Rust CLI) that converts Game Boy Advance ROMs (`.gba`) into standalone Python files that run with [pygame](https://www.pygame.org/). The output is human-readable, modifiable Python source code that, when executed, reproduces the game's behavior. It is **NOT an emulator** — the goal is a `.py` file you can open, read, and edit.
@@ -20,30 +20,39 @@ Project is in active development. The transpilation pipeline works end-to-end; p
 |-------|--------|
 | Transpile to Python (0 instruction decode failures) | 91/91 |
 | Smoke test (transpile + syntax check) | 91/91 |
-| Visually verified vs mGBA golden (<30% pixel difference) | 88/91 |
-| Known failures (smoke or visual) | 2/91 |
+| Pixel-exact vs mGBA golden (<=5% pixel difference) | see `test-reports/` |
+| MARGINAL (5-30% pixel difference — runs, close, NOT certified) | see `test-reports/` |
+| Known failures (>30% pixel difference) | 0/91 |
 | Runtime hangs (IRQ/DMA/timer paths) | 0/91 |
-| SKIP (corrupt ROM or OOM) | 1/91 |
+| SKIP (corrupt ROM or OOM) | 0/91 |
 
-**Pass rate: 96.7%** (88 PASS, 2 FAIL, 1 INCONCLUSIVE)
+The suite reports two bands: PASS (<=5% of pixels differ) and MARGINAL (5-30%). A
+MARGINAL ROM is not certified work. Do not read "the suite is green" as "every ROM is
+verified" — run `python3 scripts/run_tests.py --level 3 --parallel 4 --strict` and the
+summary line carries the real counts. Do not hard-code a pass count here; it goes stale
+in one sweep.
+
+**Pass rate: 79.1%** — 72 PASS (<=5% pixel diff), 19 MARGINAL (5-30%), 0 FAIL. A MARGINAL ROM
+runs and is close but is not certified; the bar tightened on 2026-11-20.
 
 All previously SKIP/timeout ROMs now PASS: `helloAudio`, `rates`, `song`, `sprite-hmosaic`.
 
 ### What works
 
 - **CPU core** — ARM7TDMI: ARM mode (~160 unique opcodes) and Thumb mode (~60 unique opcodes), CPSR flag tracking, all 16 condition codes, global register propagation.
-- **BIOS SWI handlers** — 32 BIOS SWI handlers (Halt, Div, Sqrt, CpuSet/CpuFastSet, LZ77/Huffman/RLE decompression, ArcTan, ObjAffineSet, BgAffineSet, and more).
+- **BIOS SWI handlers** — 21 BIOS SWI handlers in `bios.py` (measured: `grep -c 'def swi_' crates/gbatopy-cli/assets/gba_runtime/bios.py`) (Halt, Div, Sqrt, CpuSet/CpuFastSet, LZ77/Huffman/RLE decompression, ArcTan, ObjAffineSet, BgAffineSet, and more).
 - **PPU rendering** — Mode 0 (4BPP text tiles) verified on `shades`, `hello`, `helloWorld`, `hello_world`; Mode 2 (affine) INCONCLUSIVE on `mode2` (DMA timing); Mode 3 (16-bit bitmap) verified on `stripes`, `mode3`, `bgx`; Mode 4 (8BPP bitmap) verified on `mode4`.
 - **Interrupt system** — VBlank/HBlank/VCount dispatch, timer IRQs (0-3), DMA IRQs, keypad IRQ, IE/IF/IME handling with ARM/Thumb mode switching.
 - **DMA** — 4 channels with all trigger modes; HBlank DMA verified via `bgx`.
 - **Timers** — 0-3 with prescaler (1/64/256/1024) and cascade mode.
 - **Input** — KEYINPUT / KEYCNT registers.
-- **Save types** — SRAM, Flash64, Flash128, none.
+- **Save types** — SRAM modelled; Flash64/Flash128/EEPROM unmodelled (F445).
 - **Memory map** — ROM, EWRAM, IWRAM, MMIO, VRAM, Palette RAM, OAM with mirrors.
 
 ### What does NOT work (or is not verified)
 
-- **PPU Mode 1 affine** — code exists, not verified.
+- **PPU Mode 1 affine** — implemented and unit-tested (5 tests), but there is no Mode 1 render
+golden, so it carries no visual verification.
 - **Window layers, blend, mosaic** — implemented and verified (window_midframe, sprite-hmosaic PASS).
 - **Sprite rendering** — Implemented and verified.
 - **Audio synthesis** — APU infrastructure (4 channels, FIFO A/B) implemented; `song.gba`, `rates.gba` now PASS. End-to-end verification ongoing.
@@ -212,7 +221,7 @@ Lua API exposed by the patched mGBA:
 ROM bytes -> Disassembly -> Python code gen -> Executable Python
 ```
 
-- **Disassembler** (`crates/gbatopy-disasm/`) — decodes ARM/Thumb instructions (~100% coverage).
+- **Disassembler** (`crates/gbatopy-disasm/`) — decodes ARM/Thumb instructions. Per-ROM feature coverage is measurable: `scripts/verify/coverage_tracker.py /tmp/<rom>.py` reports the ARM/Thumb/MMIO/PPU/SWI features a ROM actually uses (e.g. stripes: ARM 35/42, Thumb 30/51, MMIO 38/87, PPU 6/6, SWI 24/45). An "~100% coverage" figure for the disassembler itself is an un-reproduced estimate and should not be quoted.
 - **Code generator** (`crates/gbatopy-cli/src/codegen/`) — ARM/Thumb to Python translation.
 - **Python runtime** (`crates/gbatopy-cli/assets/gba_runtime/`) — CPU, PPU, memory, DMA, timers, APU modules embedded into the generated Python.
 - **Test framework** (`crates/gbatopy-test/`) — Rust-based test runner with parallel execution and configurable per-ROM testing via `test-roms-config.toml`.

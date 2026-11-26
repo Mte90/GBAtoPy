@@ -1561,30 +1561,25 @@ class PPU:
             self._win1_enable_snapshots[self.vcount] = self.win1_enable
             
             # Only capture window position (left/right) when the window is on for this
-            # scanline. GBATEK: Y1 >= Y2 means the window covers the full screen (Y2=160).
+            # scanline. Edge-triggered bounds only, matching mGBA's StepWindow
+            # (video-software.c:881-892): on at y==start, off at y==end, no
+            # Y1>=Y2 full-screen special case — a vblank state like (161,5) is a
+            # no-op on hardware, not a full-screen ON.
             win0_y1, win0_y2 = self.win0_top, self.win0_bottom
-            if win0_y1 >= win0_y2:
-                # Full screen window: covers all visible scanlines (0-159)
+            # Edge-triggered: on at the start row, off at the end row. Matching
+            # mGBA means a mid-frame start-row write leaves the window on.
+            if self.vcount == win0_y1:
                 self._win0_on = True
-            else:
-                # Edge-triggered: on at the start row, off at the end row. Matching
-                # mGBA means a mid-frame start-row write leaves the window on.
-                if self.vcount == win0_y1:
-                    self._win0_on = True
-                if self.vcount == win0_y2:
-                    self._win0_on = False
+            if self.vcount == win0_y2:
+                self._win0_on = False
             if self._win0_on:
                 self._win0_snapshots[self.vcount] = (self.win0_left, self.win0_right)
 
             win1_y1, win1_y2 = self.win1_top, self.win1_bottom
-            if win1_y1 >= win1_y2:
-                # Full screen window: covers all visible scanlines (0-159)
+            if self.vcount == win1_y1:
                 self._win1_on = True
-            else:
-                if self.vcount == win1_y1:
-                    self._win1_on = True
-                if self.vcount == win1_y2:
-                    self._win1_on = False
+            if self.vcount == win1_y2:
+                self._win1_on = False
             if self._win1_on:
                 self._win1_snapshots[self.vcount] = (self.win1_left, self.win1_right)
 
@@ -1642,11 +1637,17 @@ class PPU:
             # space), so the snapshot was always (1, 1) — OBJ mosaic never fired
             # through this path.
             self._obj_mosaic_snapshots[self.vcount] = (self.obj_mosaic_h, self.obj_mosaic_v)
-            # Mode 2 renders this scanline below, after HBlank DMA fires, so the row
-            # samples the in-flight transfer the way the hardware does.
 
-        # Fire HBlank DMA AFTER the snapshot so DMA-written values land in the
-        # next scanline's snapshot, not the current one.
+        # Mode 2 renders BEFORE the HBlank DMA fires: mGBA's _startHblank draws
+        # the scanline first (video.c:213-214, drawScanline) and THEN runs the
+        # HBlank DMA (video.c:218, GBADMARunHblank). The previous render-after
+        # ordering was fitted to the retired 614-drift metering and inverted
+        # the reference's per-row sampling by one HBlank.
+        if self.mode == 2 and not self.forced_blank and self.vcount < self.screen_height:
+            self._mode2_render_scanline(self.vcount)
+
+        # Fire HBlank DMA AFTER the render and snapshot so DMA-written values
+        # land in the next scanline's line, not the current one.
         dma = self.memory._dma
         if dma is not None and self.vcount < self.screen_height:
             # F424 needs the display mode to scope progressive DMA to Mode 2. Pass
@@ -1661,11 +1662,6 @@ class PPU:
             if 2 <= self.vcount < 162:
                 dma.custom_fire()
 
-        # Mode 2 renders after the DMA snapshot: the row samples the in-flight
-        # transfer, matching the reference's row alignment.
-        if self.mode == 2 and not self.forced_blank and self.vcount < self.screen_height:
-            self._mode2_render_scanline(self.vcount)
-    
         # Save old vcount for DISPSTAT write (before increment)
         old_vcount = self.vcount
         

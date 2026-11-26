@@ -266,3 +266,56 @@ snapshot number. Un-measured figures get named as estimates.
 | suite bands | 71/19/1 mixed, T3 called it "PASS" | 72 PASS / 19 MARGINAL / 0 FAIL (post-fix sweep) |
 | gates that fail on bad input | 6 + 3 more found | 13 self-tested, incl. a uniform-colour fixture |
 | fallback dependence | unmeasured | start-delay 92.7%, minicraft 67.8%, combo 49.2% (open) |
+
+### 8.10 A Contract Change Needs a Producer Audit
+**What broke:** making every block function return an integer cycle count broke two hidden
+producers: the SWI-halt path emits a bare `return` (coprocessor.rs:95) and the cross-block
+memset peephole emits NO return at all (mod.rs:600-698). 163 blocks returned `None`; the
+canary's TypeError caught the first, but the second was caught only by a dispatched audit
+of every `return`-emitting Rust string literal in the codegen.
+**Fix:** when changing an interface contract, grep every producer of the construct BEFORE
+building (`"return` across codegen/*.rs), and rewrite stragglers at one emission chokepoint
+rather than per-site.
+
+### 8.11 pgrep Guards Self-Match Their Own Launcher
+**What broke:** the detached canary aborted with PREFLIGHT-FAIL — `pgrep -f "run_tests.py"`
+matched the bash -c wrapper that launched the script, because the wrapper's cmdline contains
+the heredoc text with that string.
+**Fix:** anchored patterns cannot self-match: `pgrep -f '^python3 .*run_tests\.py'` and
+`pgrep -x cargo`. Any future guard script uses anchors.
+
+### 8.12 A Regression After a Model-Correct Change Is a Measurement Request, Not a Verdict
+**What broke/recovered:** the F501 v1 cycle scheduler took mode2 23.75→50.0 and
+window_midframe 0.61→43.65 (suite 74/15/0/2 → 73/14/2/2). Both FAIL lanes measured WHICH
+layer regressed before any revert decision: mode2's band placement IMPROVED to golden
+(y=54/105; the residue is fitted constants stale under the new cadence — F521), and
+window_midframe's failure is a latent ppu.py branch with no mGBA counterpart that the old
+scheduler alignment never exposed (F520). v1 was KEPT with two fix-entries instead of a
+revert. The counterpattern is on record: F407 (×3 reverts), F503 — regression → revert
+without layer attribution, costing sessions.
+**Fix:** on a post-change regression, demand the layer attribution first (which measured
+behavior degraded, which improved); a change that improves the primary signal while
+exposing fitted constants or latent bugs is kept, and those become follow-up entries.
+
+### 8.13 This Arc's Numbers
+| | before | after |
+|---|---|---|
+| suite bands | 74 PASS / 15 MARGINAL / 0 FAIL / 2 INC | 73 / 14 / 2 FAIL / 2 INC (F520/F521 queued) |
+| line_timing (clock-class primary) | 28.60% | 26.72% (−1.88pp, right direction) |
+| mode2 band switch | y≈83 (wrong) | y=54/105 ≈ golden 53/106 |
+| block functions returning None | 163 (hidden) | 0 (chokepoint + memset return) |
+| main-thread tool-call drift | inline fix arcs | Session Discipline item 7: owner tags + gate redispatch |
+
+### 8.14 A Fitted Ordering "Fix" Can Invert Hardware Order for Weeks
+**What broke:** the Mode-2 render/hblank ordering — mGBA draws the scanline
+BEFORE the HBlank DMA (video.c:214 drawScanline → :218 GBADMARunHblank) — was
+switched to render-AFTER on 2026-11-20 as part of fitting the 614-drift DMA
+metering, with comments asserting it matched "the way the hardware does" it.
+The F501 cycle scheduler exposed the latent 1-line phase offset (mode2
+23.75→50.0); two re-fit attempts (measured splits) failed before a source read
+of mGBA's `_startHblank` revealed the inversion. Restoring hardware order
+recovered mode2 to exactly its pre-change baseline in one commit (b844940).
+**Fix:** a change justified as "matches the reference" must cite the reference
+AT application time — reconstructing the direction from which way made the
+diff smaller produces comments that assert false hardware claims and misdirect
+every later debugging arc. Citations are checkable; fits are not.
