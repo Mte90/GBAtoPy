@@ -497,10 +497,10 @@ class APU:
             self.wave_ram[self.wave_bank][offset % 32] = value & 0xFF
 
     def get_sample(self) -> tuple:
-        """Return mixed stereo sample (left, right)"""
+        """Return mixed stereo sample (left, right) in 128-centered 8-bit unsigned."""
         # Master enable gate — hardware accurate: audio off until ROM writes 0x80 to SOUNDCNT_X
         if not self.master_enable:
-            return (0, 0)
+            return (128, 128)  # Silence in 128-centered convention
         # Mix channels
         left = 0
         right = 0
@@ -535,9 +535,13 @@ class APU:
             left += sample * self.fifo_b.volume_left
             right += sample * self.fifo_b.volume_right
 
-        # Normalize to 0-255 range
-        left = min(255, max(0, left // 7))
-        right = min(255, max(0, right // 7))
+        # Normalize to 128-centered 8-bit unsigned range [0, 255]
+        # Convention: byte 128 = silence (zero amplitude)
+        # Signed range [-128, +127] shifted by +128 -> unsigned [0, 255]
+        left_signed = min(127, max(-128, left // 7))
+        right_signed = min(127, max(-128, right // 7))
+        left = left_signed + 128
+        right = right_signed + 128
 
         return (left, right)
 

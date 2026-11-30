@@ -28,3 +28,4 @@ palette_ram = None
 oam = None
 ewram = None
 _cpu_halted = False
+_hold_state = None  # None (no SWI-hold) or 'waiting' (SWI-0x05 hold)

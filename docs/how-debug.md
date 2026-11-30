@@ -654,7 +654,7 @@ Before editing shared PPU/runtime code, one probe must assert the precondition r
 Before writing custom probes, use the built-in mechanisms:
 
 - **D3 `setup_hooks(globals())`** — probes install via setup hooks, not post-hoc file edits. This is the correct binding point for probe functions.
-- **`scripts/state_dump.py`** — standard stage probe for memory/register snapshots.
+- **`scripts/debug/state_dump.py`** — standard stage probe for memory/register snapshots.
 - **Bounded trace flags** — `--pc-trace`, `--trace-n`, `gdb_trace.py --break-count/--peek`. Never run unbounded traces.
 - **Scratch discipline** — all scratch lives in `/tmp/gbatopy/<lane>/` with no file over ~50 MB. See AGENTS.md rules 39-42 for full resource constraints.
 

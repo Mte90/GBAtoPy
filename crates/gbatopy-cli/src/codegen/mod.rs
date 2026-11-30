@@ -7,23 +7,169 @@ use crate::analysis::{
 use crate::asset_extractor::ExtractedAssets;
 use gbatopy_disasm::arm::ArmDecoder;
 use gbatopy_disasm::thumb::ThumbDecoder;
-use gbatopy_disasm::{operand::Operand, ArmMode, CfgBuilder, DecodedInstruction};
+use gbatopy_disasm::{
+    operand::{AddressingMode, Operand},
+    ArmMode, CfgBuilder, DecodedInstruction,
+};
 pub use instruction_codegen::generate_instruction_python;
 
 use std::fs;
 
-/// Per-instruction cycle weight for IWRAM code (F501 timing model).
-/// Branches cost 3 cycles (pipeline refill); all others 1 cycle.
-/// Based on docs/research/opcode-weights.md §7.
-fn cycle_weight(inst: &DecodedInstruction) -> u32 {
-    match inst.opcode.as_str() {
-        "B" | "BL" | "BX" | "BLX" => 3,
-        "BEQ" | "BNE" | "BCS" | "BCC" | "BMI" | "BPL" | "BVS" | "BVC" |
-        "BHI" | "BLS" | "BGE" | "BLT" | "BGT" | "BLE" => 3,
-        "BLEQ" | "BLNE" | "BLCS" | "BLCC" | "BLMI" | "BLPL" | "BLVS" | "BLVC" |
-        "BLHI" | "BLLS" | "BLGE" | "BLLT" | "BLGT" | "BLLE" => 3,
-        _ => 1,
+/// Per-instruction cycle weight for IWRAM code (v2 timing model).
+///
+/// Based on docs/research/opcode-weights.md §7 (mGBA-sourced table, commit 5298c23):
+/// - ALU / other / SWI: 1 cycle
+/// - Branch with RESOLVABLE target (B/BL all conditional ARM forms; Thumb B/Bcc/BL second half):
+///   - Target in ROM range [0x08000000, 0x0A000000) -> 15 cycles (ARM mode) / 9 cycles (Thumb mode)
+///   - Otherwise (IWRAM/EWRAM targets) -> 3 cycles
+/// - BX/BLX to a REGISTER (unresolvable target): 3 cycles
+/// - LDM n registers: 2 + n cycles
+/// - STM n registers: 1 + n cycles
+/// - LDR: 3 cycles
+/// - STR: 2 cycles
+/// - MUL/MLA: 1 cycle (limb penalty is data-dependent; v3 scope)
+///
+/// F606 v3 cost-alignment refinement (+2 per ROM-resident ARM instruction):
+/// Evidence: haltcnt Δ=124 (golden mGBA) vs Δ=89 (our v3 template), haltcnt test-1 post-F603
+/// reads 13 vs mGBA's 12, F604 A/B canary endorses site-specific measurement.
+/// mGBA isa-inlines.h:73-91: ROM fetch penalty ~2 cycles beyond base IWRAM cost.
+/// Variant A: +2 ARM only, Thumb unchanged (the Δ=124 measurement is from an ARM test span).
+/// Variant B: +2 ARM AND +2 Thumb (fails line_timing canary: 14.41% vs 5.59% baseline).
+///
+/// Note: Conditional branches whose condition fails at runtime are data-dependent.
+/// We charge the taken weight (v1 semantics) since the static analysis cannot predict
+/// runtime condition outcomes.
+fn cycle_weight(inst: &DecodedInstruction, block_addr: u32) -> u32 {
+    // Helper: compute ROM fetch penalty for this instruction
+    let in_rom_range = (0x08000000..0x0A000000).contains(&block_addr);
+    let rom_fetch_penalty = |mode: ArmMode| -> u32 {
+        if in_rom_range && matches!(mode, ArmMode::Arm) {
+            2
+        } else {
+            0
+        }
+    };
+
+    // Check for BX/BLX to register first (unresolvable target)
+    if matches!(inst.opcode.as_str(), "BX" | "BLX") {
+        if let Some(Operand::Register(_)) = inst.operands.first() {
+            return 3 + rom_fetch_penalty(inst.mode);
+        }
+        // If it has an Immediate operand (BLX immediate), fall through to branch logic
     }
+
+    // Check for branch instructions with resolvable targets (Immediate operand)
+    if matches!(
+        inst.opcode.as_str(),
+        "B" | "BL"
+            | "BEQ"
+            | "BNE"
+            | "BCS"
+            | "BCC"
+            | "BMI"
+            | "BPL"
+            | "BVS"
+            | "BVC"
+            | "BHI"
+            | "BLS"
+            | "BGE"
+            | "BLT"
+            | "BGT"
+            | "BLE"
+            | "BLEQ"
+            | "BLNE"
+            | "BLCS"
+            | "BLCC"
+            | "BLMI"
+            | "BLPL"
+            | "BLVS"
+            | "BLVC"
+            | "BLHI"
+            | "BLLS"
+            | "BLGE"
+            | "BLLT"
+            | "BLGT"
+            | "BLLE"
+            | "BX"
+            | "BLX"
+    ) {
+        // Check if the operand is an Immediate (resolvable target)
+        if let Some(Operand::Immediate(target)) = inst.operands.first() {
+            // Check if target is in ROM range [0x08000000, 0x0A000000)
+            if *target >= 0x08000000 && *target < 0x0A000000 {
+                // ROM target: 15 cycles (ARM) / 9 cycles (Thumb)
+                return match inst.mode {
+                    ArmMode::Arm => 15 + rom_fetch_penalty(inst.mode),
+                    ArmMode::Thumb => 9 + rom_fetch_penalty(inst.mode),
+                };
+            } else {
+                // IWRAM/EWRAM target: 3 cycles
+                return 3 + rom_fetch_penalty(inst.mode);
+            }
+        }
+        // No Immediate operand - should have been caught by BX/BLX check above
+        // Fallback: 3 cycles (conservative)
+        return 3 + rom_fetch_penalty(inst.mode);
+    }
+
+    // Check for LDM/STM instructions (Multi operand with register list)
+    // ARM LDM/STM: opcode starts with "LDM" or "STM"
+    // Note: opcode strings may have suffixes like "LDMIA", "STMDB", "LDMF", etc.
+    if inst.opcode.starts_with("LDM") {
+        // Extract register count from Multi operand
+        for op in &inst.operands {
+            if let Operand::MemoryAddress {
+                offset: AddressingMode::Multi { registers, .. },
+                ..
+            } = op
+            {
+                return 2 + registers.len() as u32 + rom_fetch_penalty(inst.mode);
+            }
+        }
+        // Fallback if no Multi operand found (should not happen for valid LDM)
+        // Report this as a bug by using the base value
+        return 3 + rom_fetch_penalty(inst.mode);
+    }
+
+    if inst.opcode.starts_with("STM") {
+        // Extract register count from Multi operand
+        for op in &inst.operands {
+            if let Operand::MemoryAddress {
+                offset: AddressingMode::Multi { registers, .. },
+                ..
+            } = op
+            {
+                return 1 + registers.len() as u32 + rom_fetch_penalty(inst.mode);
+            }
+        }
+        // Fallback if no Multi operand found (should not happen for valid STM)
+        // Report this as a bug by using the base value
+        return 2 + rom_fetch_penalty(inst.mode);
+    }
+
+    // Check for LDR instruction
+    if inst.opcode.starts_with("LDR") {
+        return 3 + rom_fetch_penalty(inst.mode);
+    }
+
+    // Check for STR instruction
+    if inst.opcode.starts_with("STR") {
+        return 2 + rom_fetch_penalty(inst.mode);
+    }
+
+    // Default: ALU / other / SWI = 1 cycle
+    let base_weight = 1;
+
+    // F606 v3 cost-alignment: +2 per ROM-resident ARM instruction
+    // Block is ROM-resident if in range [0x08000000, 0x0A000000)
+    let in_rom_range = (0x08000000..0x0A000000).contains(&block_addr);
+    let rom_fetch_penalty = if in_rom_range && matches!(inst.mode, ArmMode::Arm) {
+        2
+    } else {
+        0
+    };
+
+    base_weight + rom_fetch_penalty
 }
 
 /// Helper function to strip inline comments from Python code
@@ -753,7 +899,7 @@ pub fn generate_python_code(
                 if inst.is_data {
                     continue;
                 }
-                block_cycles += cycle_weight(inst);
+                block_cycles += cycle_weight(inst, func_start as u32);
                 let py_stmt = generate_instruction_python(inst);
                 // Indent ALL lines, not just the first one
                 for line in py_stmt.lines() {
@@ -1387,5 +1533,263 @@ mod tests {
         // Unhandled instructions route to interpreter fallback
         assert!(result.contains("sys.stderr.write"));
         assert!(result.contains("_interp_fallback"));
+    }
+
+    // ========================================================================
+    // cycle_weight tests (v2 timing model)
+    // ========================================================================
+
+    #[test]
+    fn test_cycle_weight_arm_b_to_rom() {
+        // ARM B to ROM address [0x08000000, 0x0A000000) -> 15 cycles
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "B".to_string(),
+            operands: vec![Operand::Immediate(0x08001000)],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 15); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_arm_b_to_iwram() {
+        // ARM B to IWRAM address [0x07FF0000, 0x08000000) -> 3 cycles
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "B".to_string(),
+            operands: vec![Operand::Immediate(0x07FF0000)],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 3); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_thumb_b_to_rom() {
+        // Thumb B to ROM address -> 9 cycles
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "B".to_string(),
+            operands: vec![Operand::Immediate(0x08001000)],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Thumb,
+            raw: 0,
+            sets_flags: false,
+            width: 2,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 9); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_arm_bx_register() {
+        // ARM BX to register (unresolvable) -> 3 cycles
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "BX".to_string(),
+            operands: vec![Operand::Register(14)],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 3); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_arm_bl_conditional() {
+        // ARM BLNE to ROM -> 15 cycles
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "BLNE".to_string(),
+            operands: vec![Operand::Immediate(0x08002000)],
+            condition: Some(Condition::Ne),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 15); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_stm_four_registers() {
+        // STM with 4 registers -> 1 + 4 = 5 cycles
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "STMIA".to_string(),
+            operands: vec![
+                Operand::Register(13), // SP
+                Operand::MemoryAddress {
+                    base: 13,
+                    offset: AddressingMode::Multi {
+                        base: 13,
+                        registers: vec![0, 1, 2, 3],
+                        increment: true,
+                        pre_index: true,
+                        writeback: true,
+                        s_bit: false,
+                    },
+                    writeback: true,
+                },
+            ],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 5); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_ldm_eight_registers() {
+        // LDM with 8 registers -> 2 + 8 = 10 cycles
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "LDMIA".to_string(),
+            operands: vec![
+                Operand::Register(13), // SP
+                Operand::MemoryAddress {
+                    base: 13,
+                    offset: AddressingMode::Multi {
+                        base: 13,
+                        registers: vec![0, 1, 2, 3, 4, 5, 6, 7],
+                        increment: true,
+                        pre_index: true,
+                        writeback: true,
+                        s_bit: false,
+                    },
+                    writeback: true,
+                },
+            ],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 10); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_ldr() {
+        // LDR -> 3 cycles
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "LDR".to_string(),
+            operands: vec![
+                Operand::Register(0),
+                Operand::MemoryAddress {
+                    base: 1,
+                    offset: AddressingMode::ImmediateOffset(4),
+                    writeback: false,
+                },
+            ],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 3); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_str() {
+        // STR -> 2 cycles
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "STR".to_string(),
+            operands: vec![
+                Operand::Register(0),
+                Operand::MemoryAddress {
+                    base: 1,
+                    offset: AddressingMode::ImmediateOffset(4),
+                    writeback: false,
+                },
+            ],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 2); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_alu() {
+        // Plain ALU (ADD) -> 1 cycle
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "ADD".to_string(),
+            operands: vec![
+                Operand::Register(0),
+                Operand::Register(1),
+                Operand::Immediate(10),
+            ],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 1); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_mul() {
+        // MUL -> 1 cycle (limb penalty is data-dependent; v3 scope)
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "MUL".to_string(),
+            operands: vec![
+                Operand::Register(0),
+                Operand::Register(1),
+                Operand::Register(2),
+            ],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 1); // IWRAM block, no ROM penalty
+    }
+
+    #[test]
+    fn test_cycle_weight_ewram_target() {
+        // Branch to EWRAM [0x02000000, 0x03000000) -> 3 cycles
+        let inst = DecodedInstruction {
+            address: 0x08000000,
+            opcode: "B".to_string(),
+            operands: vec![Operand::Immediate(0x02000000)],
+            condition: Some(Condition::Al),
+            mode: ArmMode::Arm,
+            raw: 0,
+            sets_flags: false,
+            width: 4,
+            is_data: false,
+        };
+        assert_eq!(cycle_weight(&inst, 0x07FF0000), 3); // IWRAM block, no ROM penalty
     }
 }

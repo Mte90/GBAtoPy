@@ -729,6 +729,9 @@ class ARM7TDMI:
 
         if rd != 15:
             self.registers[15] += 4
+        # LDR with PC base (literal pool load): data is prefetched, costs just base (1)
+        if is_load and rn == 15:
+            return 1
         return 2
 
     def exec_extra_load_store(self, instr: int) -> int:

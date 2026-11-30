@@ -289,7 +289,7 @@ def test_mode1_affine_bg2_color0_transparency():
     memory.write_u16(0x04000024, 0x0000)  # BG2PC = 0
     memory.write_u16(0x04000026, 0x0100)  # BG2PD = 256 (1.0)
     memory.write_u32(0x04000028, 0x00000000)  # BG2X = 0
-    memory.write_u32(0x04000030, 0x00000000)  # BG2Y = 0
+    memory.write_u32(0x04000030, 0x00000000)  # BG3PA = 0
     
     # Write palette[0] = teal (14,27,24) in RGB5
     # RGB5(14,27,24) = 14 + (27<<5) + (24<<10) = 14 + 864 + 24576 = 25454 = 0x63EE

@@ -99,10 +99,10 @@ def test_souncntx_master_enable_gate():
     """SOUNDCNT_X (0x04000084): master enable (bit 7) gates mixer output."""
     apu = APU()
     
-    # Master disabled - get_sample returns (0, 0)
+    # Master disabled - get_sample returns (128, 128) - silence in 128-centered convention
     left, right = apu.get_sample()
-    assert left == 0, f"Left should be 0 when master disabled, got {left}"
-    assert right == 0, f"Right should be 0 when master disabled, got {right}"
+    assert left == 128, f"Left should be 128 (silence) when master disabled, got {left}"
+    assert right == 128, f"Right should be 128 (silence) when master disabled, got {right}"
     
     # Enable master
     apu.write_register(0x04000084, 0x80)
@@ -354,10 +354,10 @@ def test_get_sample_returns_zero_when_master_disabled():
     # Master disabled (default)
     left, right = apu.get_sample()
     
-    assert left == 0, f"Left should be 0 when master disabled, got {left}"
-    assert right == 0, f"Right should be 0 when master disabled, got {right}"
+    assert left == 128, f"Left should be 128 (silence) when master disabled, got {left}"
+    assert right == 128, f"Right should be 128 (silence) when master disabled, got {right}"
     
-    print("✓ test_get_sample_returns_zero_when_master_disabled passed")
+    print("✓ test_get_sample_returns_silence_when_master_disabled passed")
 
 
 def test_apu_register_writes_full_chain():

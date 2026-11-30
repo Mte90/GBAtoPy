@@ -321,6 +321,10 @@ class Memory:
         if timer_idx < 0 or timer_idx > 3:
             return None
         count = self._timers.get_timer(timer_idx)
+        # Peek pending DMA stall cycles (do NOT drain — drain happens at batch boundary)
+        if self._dma is not None:
+            for ch in self._dma.channels:
+                count += ch.total_pending_stall()
         if reg_offset == 0:
             return count & 0xFF
         elif reg_offset == 1:
@@ -705,9 +709,18 @@ class Memory:
             hi = self.read_u8(mapped + 1)
             return lo | (hi << 8)
         buf, start = self._buffer_for_addr(mapped, _mapped=True)
-        if buf:
+        # F610-2: Check that start+1 is in-bounds before direct access.
+        # If the buffer exists but start+1 is past the end, fall through to
+        # read_u8() which handles open-bus semantics correctly.
+        if buf is not None and start + 1 < len(buf):
             return buf[start] | (buf[start + 1] << 8)
-        return self.rom[addr - 0x08000000] | (self.rom[addr - 0x08000000 + 1] << 8)
+        # F610-2: Use read_u8() for ROM fallback — each byte access handles
+        # open-bus semantics (F510: 0x00 in [rom_size, rom_mirror_size)).
+        # Direct array access (self.rom[...]) crashes on spanning reads at
+        # the ROM's last byte (e.g., u16 at 0x0801FFF where +1 exceeds array).
+        lo = self.read_u8(mapped)
+        hi = self.read_u8(mapped + 1)
+        return lo | (hi << 8)
     
     def read_u32(self, addr: int) -> int:
         """Read 32-bit unsigned value"""
@@ -849,7 +862,45 @@ class Memory:
 
         if MemoryMap.IO_START <= addr <= MemoryMap.IO_END:
             offset = addr - MemoryMap.IO_START
-            self.io[offset] = value
+            # F620: Discard writes to undefined IO addresses (open-bus).
+            # mGBA's io write switch (io.c:311-477) handles only defined registers.
+            # Writes to undefined addresses are discarded (io[] stays 0x00).
+            # Defined IO register map (from _dispatch_hal_write/_dispatch_hal_read):
+            #   0x00-0x5F: PPU registers
+            #   0x20-0x2E: Affine background parameters
+            #   0x48-0x4F: Window registers
+            #   0x60-0x8F: Sound control registers (APU)
+            #   0x90-0x9F: WAVE_RAM (APU) - stored in APU, not io[]
+            #   0xA0-0xA7: FIFO registers (APU) - stored in APU, not io[]
+            #   0xB0-0xEF: DMA registers
+            #   0x100-0x10F: Timer registers
+            #   0x130-0x133: KEYINPUT/KEYCNT
+            #   0x200-0x203: IE/IF interrupt registers
+            #   0x208-0x209: IME register
+            # Undefined: 0x56-0x5F, 0x8A-0x8F, 0xA8-0xAF, 0xF0-0xFF, 0x110-0x12F,
+            #            0x134-0x1FF, 0x204-0x207, 0x20A-0x2FF, 0x302-0x7FF
+            # For WAVE_RAM (0x90-0x9F) and FIFO (0xA0-0xA7): APU handles storage,
+            # so we still dispatch but do NOT persist to io[] (mGBA-correct).
+            is_defined = (
+                0x00 <= offset <= 0x5F or  # PPU
+                0x60 <= offset <= 0x8F or  # Sound control
+                0x90 <= offset <= 0x9F or  # WAVE_RAM (APU-managed)
+                0xA0 <= offset <= 0xA7 or  # FIFO (APU-managed)
+                0xB0 <= offset <= 0xEF or  # DMA
+                0x100 <= offset <= 0x10F or  # Timers
+                offset in (0x130, 0x131, 0x132, 0x133) or  # KEYINPUT/KEYCNT
+                offset in (0x200, 0x201, 0x202, 0x203) or  # IE/IF
+                offset in (0x208, 0x209)  # IME
+            )
+            if not is_defined:
+                # Undefined IO address: discard write (mGBA-correct open-bus behavior)
+                self.open_bus = value
+                return
+            # Defined address: persist to io[] UNLESS APU-managed (WAVE_RAM/FIFO).
+            # For WAVE_RAM (0x90-0x9F) and FIFO (0xA0-0xA7), the APU handler stores
+            # the data separately. mGBA's io[] stays 0x00 for these addresses.
+            if not (0x90 <= offset <= 0xA7):
+                self.io[offset] = value
             self.open_bus = value
             if not _from_multibyte:
                 reg_base = addr & ~1

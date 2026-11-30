@@ -75,6 +75,10 @@ class DMAChannel:
         self._orig_dst = 0
         self._orig_count = 0
         self.latch: int = 0
+        # F524: pending stall cycles accumulator (CPU-stall during DMA transfer)
+        # Formula: per unit = 2 + ws_src + ws_dst (worst-case ROM-subscript defaults)
+        # First unit adds non-sequential penalty. See docs/research/opcode-weights.md §5.
+        self.pending_stall_cycles: int = 0
     def attach_interrupts(self, interrupts):
         self._interrupts = interrupts
 
@@ -170,6 +174,20 @@ class DMAChannel:
             return 0x10000 if self.is_32bit() else 0x4000
         return self.count
 
+    def accumulate_stall(self, cycles: int) -> None:
+        """Accumulate CPU stall cycles for this DMA unit."""
+        self.pending_stall_cycles += cycles
+
+    def drain_stall(self) -> int:
+        """Drain and return pending stall cycles. Resets accumulator to 0."""
+        _stall = self.pending_stall_cycles
+        self.pending_stall_cycles = 0
+        return _stall
+
+    def total_pending_stall(self) -> int:
+        """Return total pending stall across all channels (for debugging)."""
+        return self.pending_stall_cycles
+
 
 class DMA:
     """GBA DMA Controller with 4 channels"""
@@ -187,6 +205,11 @@ class DMA:
             DMAChannel(2, None),
             DMAChannel(3, None),
         ]
+        # F424: Mode 2 split phase (drifts every 10 HBlanks)
+        self._mode2_split_phase = 0
+        # F648 M1b: line-attribution anchor state
+        self._charged_this_line = False  # True once we've charged at the 1011 boundary
+        self._last_line_charged_count = {}  # channel_id -> count charged at 1011
 
     def attach_memory(self, mem):
         self.mem = mem
@@ -241,6 +264,11 @@ class DMA:
         progress is saved on the channel and the completion path (address writeback,
         ENABLE clear, DMA IRQ) is deferred to the final slice.
         
+        F524: Accumulates pending_stall_cycles per unit transferred (2 + ws_src + ws_dst).
+        The stall is NOT drained here — it is drained at the scanline cycle budget
+        charge sites in game_loop.py (after dispatch + after _interp_fallback), and
+        also charged to timers. See game_loop.py drain sites.
+        
         Args:
             ch: DMA channel to transfer
             max_units: transfer at most this many units, saving progress if it stops short
@@ -262,6 +290,11 @@ class DMA:
         dst = ch.dst_addr
         orig_dst = ch.dst_addr
         orig_src = ch.src_addr
+
+        # F648 M1b: Stall cycles are now charged at the line-attribution anchor
+        # (cycle_offset >= 1011) via charge_at_line_start(), not per-unit here.
+        # This ensures line N's hblank cost is attributed to line N, not line N+1.
+        # Mid-line count changes are reconciled at the transfer site (see hblank_fire).
 
         units = count if max_units is None else min(count, max_units)
         for _ in range(units):
@@ -345,6 +378,45 @@ class DMA:
         if ch.irq_enabled and self._interrupts:
             self._interrupts.dma_irq(ch.channel_id)
 
+    def charge_at_line_start(self, cycle_offset: int) -> None:
+        """F648 M1b: Once-per-line charge at the first instruction boundary >= 1011.
+        
+        The anchor is 1008 (HBlank start) + 3 = 1011. At this boundary, charge
+        the armed hblank channel's CURRENT unit count (from get_count_value)
+        at 2cy/unit into the pending stall.
+        
+        This moves the charge from inside _do_transfer (line-end) to the
+        line-attribution anchor, so line N's hblank cost is attributed to line N,
+        not line N+1.
+        """
+        if cycle_offset < 1011:
+            return
+        if self._charged_this_line:
+            return  # Already charged this line
+        
+        self._charged_this_line = True
+        
+        # Charge hblank-triggered channels (timing=10)
+        for ch in self.channels:
+            ch.read_from_memory()
+            if not ch.enabled or ch.busy:
+                continue
+            if ch.is_hblank():
+                # Charge the CURRENT unit count at 2cy/unit
+                units = ch.get_count_value()
+                if units > 0:
+                    _STALL_PER_UNIT = 2
+                    ch.accumulate_stall(_STALL_PER_UNIT * units)
+                    # Track for mid-line reconciliation
+                    self._last_line_charged_count[ch.channel_id] = units
+    
+    def reset_line_charge(self) -> None:
+        """F648 M1b: Reset line charge state at the start of each scanline.
+        
+        Called once per scanline before instruction execution begins.
+        """
+        self._charged_this_line = False
+
     def step(self):
         for ch in self.channels:
             ch.read_from_memory()
@@ -373,6 +445,9 @@ class DMA:
         sets before firing), the burst is split across two scanlines the way mGBA
         delivers it, so Mode 2's per-scanline texel sampling sees the in-flight
         VRAM value. Other video modes keep the whole-transfer path.
+        
+        F648 M1b: mid-line reconciliation - if count changed between the 1011 charge
+        and now, re-charge the positive delta at the transfer site.
         """
         ppu_mode = getattr(self, 'ppu_mode', 0)
         for ch in self.channels:
@@ -380,6 +455,11 @@ class DMA:
             if not ch.enabled or ch.busy:
                 continue
             if ch.is_hblank():
+                # F648 M1b: mid-line reconciliation
+                _last_charged = self._last_line_charged_count.get(ch.channel_id, 0)
+                _current = ch.get_count_value()
+                _recharge = max(0, _current - _last_charged) if _last_charged > 0 else 0
+                
                 if ppu_mode == 2:
                     # Start at the phase the measurement actually reports: the drift begins
                     # at 614/2 (phase 0). Seeding 8 made the split index a value fitted to
@@ -390,6 +470,11 @@ class DMA:
                         self._mode2_split_phase = (phase + 1) % _MODE2_SPLIT_STEPS
                 else:
                     self._do_transfer(ch)
+                
+                # F648 M1b: recharge the delta after transfer
+                if _recharge > 0:
+                    _STALL_PER_UNIT = 2
+                    ch.accumulate_stall(_STALL_PER_UNIT * _recharge)
 
     def custom_fire(self):
         """GBATEK §12.4 / mGBA video.c:220-222 + dma.c:187-196: channel 3's

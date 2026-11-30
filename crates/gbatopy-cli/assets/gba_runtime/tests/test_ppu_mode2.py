@@ -65,7 +65,7 @@ def test_mode2_renders_bg2_identity():
     memory.write_u16(0x04000026, 256)  # BG2PD
     memory.write_u32(0x04000028, 0)    # BG2X
     memory.write_u32(0x0400002C, 0)    # BG2X/Y
-    memory.write_u32(0x04000030, 0)    # BG2Y
+    memory.write_u32(0x04000030, 0)    # BG3PA
     
     # Write tile data: tile 0 is 64 bytes (8BPP), fill with palette index 1
     tile_addr = 0x06000000
@@ -344,7 +344,7 @@ def test_mode2_bg2_2x_scale():
     memory.write_u16(0x04000026, 128)  # BG2PD
     memory.write_u32(0x04000028, 0)    # BG2X
     memory.write_u32(0x0400002C, 0)    # BG2X/Y
-    memory.write_u32(0x04000030, 0)    # BG2Y
+    memory.write_u32(0x04000030, 0)    # BG3PA
     
     # Write tile data: tile 0 with red, tile 1 with blue
     tile_addr = 0x06000000

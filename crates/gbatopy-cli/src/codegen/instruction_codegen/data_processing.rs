@@ -466,7 +466,7 @@ fn generate_sub(ops: &[Operand], op: &str, sets_flags: bool) -> Option<String> {
                         ""
                     };
                     return Some(format!(
-                        "_a_val = {}\n_b_val = {}\n_full = _a_val - _b_val{}\nregisters[{}] = _full & 0xFFFFFFFF\n_result = _full & 0xFFFFFFFF\ncpsr['n'] = (_result >> 31) & 1\ncpsr['z'] = 1 if _result == 0 else 0\ncpsr['c'] = 1 if _a_val >= _b_val else 0\n_a_s = _a_val if _a_val < 0x80000000 else _a_val - 0x100000000\n_b_s = _b_val if _b_val < 0x80000000 else _b_val - 0x100000000\n_result_s = _result if _result < 0x80000000 else _result - 0x100000000\ncpsr['v'] = 1 if (_a_s >= 0 and _b_s < 0 and _result_s < 0) or (_a_s < 0 and _b_s >= 0 and _result_s >= 0) else 0",
+                        "_a_val = {}\n_b_val = {}\n_full = _a_val - _b_val{}\nregisters[{}] = _full & 0xFFFFFFFF\n_result = _full & 0xFFFFFFFF\ncpsr['n'] = (_result >> 31) & 1\ncpsr['z'] = 1 if _result == 0 else 0\ncpsr['c'] = 1 if _full >= 0 else 0\n_a_s = _a_val if _a_val < 0x80000000 else _a_val - 0x100000000\n_b_s = _b_val if _b_val < 0x80000000 else _b_val - 0x100000000\n_result_s = _result if _result < 0x80000000 else _result - 0x100000000\ncpsr['v'] = 1 if (_a_s >= 0 and _b_s < 0 and _result_s < 0) or (_a_s < 0 and _b_s >= 0 and _result_s >= 0) else 0",
                         a, b, borrow, rd
                     ));
                 }
@@ -490,7 +490,7 @@ fn generate_sub(ops: &[Operand], op: &str, sets_flags: bool) -> Option<String> {
                         ""
                     };
                     return Some(format!(
-                        "_a_val = {}\n_b_val = {}\n_full = _a_val - _b_val{}\nregisters[{}] = _full & 0xFFFFFFFF\n_result = _full & 0xFFFFFFFF\ncpsr['n'] = (_result >> 31) & 1\ncpsr['z'] = 1 if _result == 0 else 0\ncpsr['c'] = 1 if _a_val >= _b_val else 0\n_a_s = _a_val if _a_val < 0x80000000 else _a_val - 0x100000000\n_b_s = _b_val if _b_val < 0x80000000 else _b_val - 0x100000000\n_result_s = _result if _result < 0x80000000 else _result - 0x100000000\ncpsr['v'] = 1 if (_a_s >= 0 and _b_s < 0 and _result_s < 0) or (_a_s < 0 and _b_s >= 0 and _result_s >= 0) else 0",
+                        "_a_val = {}\n_b_val = {}\n_full = _a_val - _b_val{}\nregisters[{}] = _full & 0xFFFFFFFF\n_result = _full & 0xFFFFFFFF\ncpsr['n'] = (_result >> 31) & 1\ncpsr['z'] = 1 if _result == 0 else 0\ncpsr['c'] = 1 if _full >= 0 else 0\n_a_s = _a_val if _a_val < 0x80000000 else _a_val - 0x100000000\n_b_s = _b_val if _b_val < 0x80000000 else _b_val - 0x100000000\n_result_s = _result if _result < 0x80000000 else _result - 0x100000000\ncpsr['v'] = 1 if (_a_s >= 0 and _b_s < 0 and _result_s < 0) or (_a_s < 0 and _b_s >= 0 and _result_s >= 0) else 0",
                         a, b, borrow, rd
                     ));
                 }
@@ -768,7 +768,7 @@ fn generate_neg(ops: &[Operand], sets_flags: bool) -> Option<String> {
             let rs = operand_to_expr(&ops[1]);
             if sets_flags {
                 return Some(format!(
-                    "_a_val = 0\n_b_val = {}\n_full = _a_val - _b_val\nregisters[{}] = _full & 0xFFFFFFFF\n_result = _full & 0xFFFFFFFF\ncpsr['n'] = (_result >> 31) & 1\ncpsr['z'] = 1 if _result == 0 else 0\ncpsr['c'] = 1 if _a_val >= _b_val else 0\n_a_s = 0\n_b_s = _b_val if _b_val < 0x80000000 else _b_val - 0x100000000\n_result_s = _result if _result < 0x80000000 else _result - 0x100000000\ncpsr['v'] = 1 if (_a_s >= 0 and _b_s < 0 and _result_s < 0) or (_a_s < 0 and _b_s >= 0 and _result_s >= 0) else 0",
+                    "_a_val = 0\n_b_val = {}\n_full = _a_val - _b_val\nregisters[{}] = _full & 0xFFFFFFFF\n_result = _full & 0xFFFFFFFF\ncpsr['n'] = (_result >> 31) & 1\ncpsr['z'] = 1 if _result == 0 else 0\ncpsr['c'] = 1 if _full >= 0 else 0\n_a_s = 0\n_b_s = _b_val if _b_val < 0x80000000 else _b_val - 0x100000000\n_result_s = _result if _result < 0x80000000 else _result - 0x100000000\ncpsr['v'] = 1 if (_a_s >= 0 and _b_s < 0 and _result_s < 0) or (_a_s < 0 and _b_s >= 0 and _result_s >= 0) else 0",
                     rs, rd
                 ));
             }
@@ -1649,8 +1649,10 @@ mod tests {
 
     #[test]
     fn test_generate_add_pc_source_thumb() {
-        // Test Thumb-mode PC resolution: PC = (address + 4) & !3 (word-aligned)
-        // address = 0x08008F0A, (address + 4) = 0x08008F0E, & !3 = 0x08008F0C = 134254348
+        // Committed spec (2026-11-19, the-purple-night FAIL->PASS, suite 88->89):
+        // Thumb hi-register PC reads resolve to (address + 4) UNMASKED; the & !3
+        // word-alignment applies only to PC-relative ADR/form-12-style immediates.
+        // address = 0x08008F0A, (address + 4) = 0x08008F0E = 134254350
         let inst = make_inst(
             "ADD",
             vec![
@@ -1663,14 +1665,14 @@ mod tests {
             0x08008F0A,
         );
         let code = generate(&inst).unwrap();
-        // 0x08008F0C = 134254348 (decimal)
+        // 0x08008F0E = 134254350 (decimal)
         assert!(
-            code.contains("134254348"),
-            "Expected PC value 134254348 (0x08008F0C) for Thumb & !3 in: {}",
+            code.contains("134254350"),
+            "Expected PC value 134254350 (0x08008F0E) unmasked Thumb hi-reg PC read in: {}",
             code
         );
 
-        // Case 2: address mod 4 == 0 (no difference between & !1 and & !3)
+        // Case 2: address mod 4 == 0 (mask-neutral — aligned either way)
         // address = 0x08000000, (address + 4) = 0x08000004
         let inst2 = make_inst(
             "ADD",
@@ -1835,5 +1837,91 @@ mod tests {
         );
         let code = generate(&inst).unwrap();
         assert!(code.contains("int(rm_val) * int(rs_val)"));
+    }
+
+    #[test]
+    fn test_sbc_carry_out_fuzz() {
+        // Fuzz-verify generate_sub's carry-out formula against the interpreter definition.
+        // The interpreter formula (arm7tdmi.py:611): carry_out = 1 if operand1 >= operand2 + (1 - c) else 0
+        // Our fix: carry_out = 1 if _full >= 0 else 0, where _full = _a_val - _b_val - borrow
+        // These must match over the full input regime.
+        use std::collections::HashSet;
+        let mut tested = HashSet::new();
+        let mut mismatches = 0;
+
+        // Test 200k+ random cases including boundary conditions
+        let test_cases: Vec<(u32, u32, u32)> = {
+            // Boundary cases
+            let mut cases = vec![
+                (0, 0, 0),
+                (0, 0, 1),
+                (0xFFFFFFFF, 0xFFFFFFFF, 0),
+                (0xFFFFFFFF, 0xFFFFFFFF, 1),
+                (0, 0xFFFFFFFF, 0),
+                (0xFFFFFFFF, 0, 0),
+                (0, 1, 0),
+                (1, 0, 0),
+                (100, 100, 0),
+                (100, 100, 1),
+            ];
+            // Random cases with seeded RNG for reproducibility
+            let mut seed: u64 = 12345;
+            for _ in 0..200000 {
+                // Simple LCG for reproducibility
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let a = (seed & 0xFFFFFFFF) as u32;
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let b = (seed & 0xFFFFFFFF) as u32;
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let c_in = (seed & 1) as u32;
+                cases.push((a, b, c_in));
+            }
+            cases
+        };
+
+        for (a, b, c_in) in test_cases {
+            let key = (a, b, c_in);
+            if !tested.insert(key) {
+                continue; // Skip duplicates
+            }
+
+            // Compute expected carry using interpreter formula
+            let operand1 = a as u64;
+            let operand2 = b as u64;
+            let c_bit = c_in as u64;
+            let expected_carry = if operand1 >= operand2 + (1 - c_bit) {
+                1
+            } else {
+                0
+            };
+
+            // Compute actual carry using our formula
+            let a_val = a as i64;
+            let b_val = b as i64;
+            let borrow = if c_in == 1 { 0 } else { 1 };
+            let full = a_val - b_val - borrow;
+            let actual_carry = if full >= 0 { 1 } else { 0 };
+
+            if actual_carry != expected_carry {
+                mismatches += 1;
+                if mismatches <= 5 {
+                    eprintln!(
+                        "Mismatch: a=0x{:08X}, b=0x{:08X}, c_in={} | expected={}, actual={}",
+                        a, b, c_in, expected_carry, actual_carry
+                    );
+                }
+            }
+        }
+
+        assert_eq!(
+            mismatches, 0,
+            "SBC carry-out formula mismatch over full input regime"
+        );
     }
 }

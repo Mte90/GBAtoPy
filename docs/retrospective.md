@@ -319,3 +319,93 @@ recovered mode2 to exactly its pre-change baseline in one commit (b844940).
 AT application time — reconstructing the direction from which way made the
 diff smaller produces comments that assert false hardware claims and misdirect
 every later debugging arc. Citations are checkable; fits are not.
+
+### 8.15 An include_str! Template Edit Is Invisible Without a Rebuild — and a Self-Comparing A/B Proves Nothing
+**What broke:** the F523 dedup fixer restructured the game_loop template (−127 net lines),
+then reported "before/after transpiles byte-identical (same md5)" and green canaries —
+but both transpiles had been generated from the PRE-EDIT template: the embed is
+`include_str!` (mod.rs:1243), and the binary had not been rebuilt between the two runs.
+The identical md5 pair compared the same code to itself; the canaries tested the old
+binary. The tell: the "after" file contained zero occurrences of the new unified
+function, and a real A/B after `cargo build` showed a 549-line output diff as expected.
+**Fix:** for any asset consumed at build time, the A/B must be: stash → build → capture →
+restore → build → capture. An identity result on a changed input is a verification red
+flag, not a success — when two files that must differ come back identical, the first
+suspect is the measurement path, and the grep-for-the-new-symbol check costs one call.
+
+### 8.16 Lane Self-Checks Verify Nothing — Re-measure the Decisive Artifact Yourself
+**What happened (three instances, one session, F524/F527/F528):** (1) F524 round 1 gated five
+drain sites on a ghost `memory.dma` attribute and reported "all canaries stable" — stable
+because the drains never executed; (2) F527 reported "mode2 absorbs the stall, diff
+unchanged" for a charge later proven behaviorally inert (the tail-charge refunded it 1:1) —
+the explanation was invented, not measured; (3) F528 reported "mode2 14.2%, no regression
+from baseline 28.12" — a fresh run returned bit-identical 28.12, and its 128kb target was
+also bit-unchanged: the fix was a double no-op (it skipped fills that `max(0, budget -
+accumulated)` had already zeroed), so its own primary observable (the rendered T0 digits)
+couldn't have moved — but no decode was run to notice.
+**The pattern:** a lane with an unsound premise produces plausible-sounding verification
+that never touches the decisive artifact; when its number contradicts its own baseline
+(14.2 "is" 28.12) or its own mechanism (digits changed but pixel diff identical), the
+self-check has already failed. The tell-tale contradiction pairs: *baseline-mismatch* and
+*mechanism-vs-observable mismatch*.
+**The rule:** after every fixer lane, re-run ONE decisive measurement yourself before any
+commit: the target ROM's number against the pre-fix value, and the loudest control. A
+contradictory pair inside a lane's report is not a nuance — it is disproof. Budget: two
+canary runs, ~90 seconds; cost of skipping: a revert round plus a polluted WORKPLAN row
+(as F527's row had to be re-corrected twice after my own edit spliced it).
+
+### 8.17 Probe-First Wins, Lane-Designed Fixes Lose — and the Third Path Is Ours
+**The pattern (one stretch, six implementation rounds):** every landed change started with a live
+measurement of the thing it changed — F528's timer-read peek (a live T0 capture found reads racing
+the batch drain), the F501-v3 fetch term (a hand-patched probe hit 5.59% before any codegen lane),
+the SBC-carry root cause (a bounded probe showed haltcnt's stall was a wrong carry bit after three
+sessions of DMA-poll theorizing). Both failed implementations — F527's event-drain and F532's two
+attempts — were lane-designed from theory, and each invented a mechanism ("cadence absorption",
+"transpiler expects full-count") instead of measuring one. The probe-first rule is now AGENTS.md 8f.
+**The third path:** when a fixer lane fails or reports self-contradictory numbers, the fastest move
+was never a challenge round — it was the orchestrator taking the decisive measurement inline
+(bounded ≤4 calls). The v3 constants took two failed lane rounds (wrong shape, stale-binary
+identical outputs) and then landed exactly with a 3-call surgical edit at the probe's site.
+Challenge rounds verify nothing because the lane that mis-measured once will mis-measure again
+(reentry 8.16); the re-measure rule is now AGENTS.md Evidence Contract item 4.
+**Slot doctrine:** with two concurrent slots, one shared-code fixer + one read-only measurement
+lane never collided; the failure modes clustered when implementation-shaped lanes ran without a
+measurement partner.
+**The backlog-wipe near-miss:** a 68-row generation lane silently rewrote WORKPLAN.md from 1113
+lines to 153, keeping only its own rows. The recovery (salvage → git restore → surgical merge)
+cost 8 tool calls — cheap, but only because the row-count check ran before committing. Structural
+integrity of a generated document is verified by counting, not by reading samples; the check is
+now AGENTS.md 24a.
+
+## 8.18 — Source-citation premises die at the diff, not in debate (2026-11-28)
+
+Two investigation lanes in one session asserted mGBA source behavior from memory: the
+F532-3 mode2 diagnostic claimed "Real HW + mGBA fire HBlank (DMA) before the PPU reads
+VRAM" (refuting our landed render-before-hblank order), and each earlier lane's
+"cycling forever" reading of the proposal blend came from PNG-difference overreach.
+Both were refuted by re-reading the cited source first-hand (video.c:213-218 draws
+BEFORE GBADMARunHblank; the counter measurement showed both runtimes going static).
+The counter-pattern: a lane's measurement is usually trustworthy; its SOURCE
+CITATIONS are the hallucination-prone half. The rule-8c check (read the cited
+file:line before acting) exists exactly for this — and both times it caught the
+premise BEFORE a fix was built on it. The prior fixer's unbounded prefetch window
+(missing lower bound) is the same class in code form: `pc < last + 32` scopes every
+distant return path — the written check was not the designed check. Verify the
+predicates, not the summaries.
+
+## 8.19 — Probe artifacts have bugs too; only re-measurement separates them (2026-11-28)
+
+The cascade7 arc ran three probes on one ROM and each taught a different failure of
+measurement discipline: (1) an explorer reported the ROM's IE/DISPSTAT values as
+measured when they were inferred — a NOT-measured claim; (2) the follow-up lane that
+'refuted' the premise had hooked the WRONG MMIO ADDRESS (0x0400000E vs 0x04000200) and
+measured nothing — a refutation refute itself; (3) only the third probe, which re-ran
+everything from the stone with cross-checked addresses, produced truth: no deadlock,
+no IRQ issue, a BG tile-VRAM rendering gap. The lesson stack: a probe log that shows
+zero events is not a negative result unless the probe's ADDRESS and hook path were
+themselves verified (log the hook's construction, not just its output); a refutation
+carries the same evidence burden as a claim; and the sharpest instrument for premise-
+checking is an independent re-measurement with different tooling (the second probe
+used a different harness and thereby found the first's bug). Also: python capstone's
+disasm() is broken in this environment (returns 0 instructions) — hand-decode or fix
+the binding before any lane relies on it.

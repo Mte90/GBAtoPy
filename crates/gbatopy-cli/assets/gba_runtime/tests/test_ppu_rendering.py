@@ -554,8 +554,8 @@ def test_mode1_affine_bg2_renders():
     memory.write_u16(0x04000024, 0)    # BG2PC
     memory.write_u16(0x04000026, 256)  # BG2PD
     memory.write_u32(0x04000028, 0)    # BG2X (lower 16 bits)
-    memory.write_u32(0x0400002C, 0)    # BG2X (upper 16 bits) + BG2Y
-    memory.write_u32(0x04000030, 0)    # BG2Y (upper 16 bits) + reserved
+    memory.write_u32(0x0400002C, 0)    # BG2Y (LO+HI, one u32)
+    memory.write_u32(0x04000030, 0)    # BG3PA+BG3PB (per io.h layout)
     
     # Write tile data: tile 0 is 64 bytes (8BPP), fill with palette index 1
     tile_addr = 0x06000000
@@ -605,8 +605,8 @@ def test_mode1_text_plus_affine_composite():
     memory.write_u16(0x04000024, 0)    # BG2PC
     memory.write_u16(0x04000026, 256)  # BG2PD
     memory.write_u32(0x04000028, 0)    # BG2X
-    memory.write_u32(0x0400002C, 0)    # BG2X/Y
-    memory.write_u32(0x04000030, 0)    # BG2Y
+    memory.write_u32(0x0400002C, 0)    # BG2Y (LO+HI, one u32)
+    memory.write_u32(0x04000030, 0)    # BG3PA
     
     # Write BG0 tile data: tile 0 with palette index 1 (red)
     tile_addr_bg0 = 0x06000000

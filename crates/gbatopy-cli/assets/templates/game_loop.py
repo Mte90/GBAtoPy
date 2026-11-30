@@ -50,6 +50,9 @@ _swi_caller_pc = None  # Save PC (caller's return address) when SWI halts
 _sound_work_area = None  # Sound driver work area pointer (SWI 0x1A)
 _sound_mode = 0  # Sound driver mode (SWI 0x1B)
 _sound_vsync_enabled = True  # VSync sound processing enabled (SWI 0x28/0x29)
+# F608: prefetch-buffer scoping for ROM fetch costs
+_last_rom_pc = None  # Last dispatched ROM block start address
+_rom_prefetch_hit = False  # True when next ROM fetch is within +32 prefetch window
 
 
 def swi_handler(swi_field):
@@ -57,7 +60,7 @@ def swi_handler(swi_field):
     ARM codegen extracts bits 23:16 of the 24-bit comment field (GBA BIOS
     convention, mGBA: immediate >> 16). Thumb codegen extracts bits 7:0.
     Handler receives the 8-bit SWI number directly."""
-    global _cpu_halted, _halt_reason, _swi_lr, _swi_caller_pc
+    global _cpu_halted, _hold_state, _in_hold_sequence, _halt_reason, _swi_lr, _swi_caller_pc
     swi_num = swi_field & 0xFF
     # Save CPSR to SPSR_svc (ARM SWI exception entry)
     cpsr['spsr_svc'] = _cpsr_to_int(cpsr)
@@ -192,13 +195,13 @@ def swi_handler(swi_field):
     elif swi_num == 0x05:  # VBlankIntrWait — wakes on VBlank IRQ ONLY
         _swi_lr = registers[14]  # Save LR_svc (SWI return address)
         _swi_caller_pc = (registers[15] + (2 if cpsr.get('t', 0) else 4)) & 0xFFFFFFFF
-        # Per HLE BIOS: clear IF.0, set IME=1, halt. IE.0/DISPSTAT.3 managed by game ROM.
+        # Per HLE BIOS: clear IF.0, set IME=1, hold. IE.0/DISPSTAT.3 managed by game ROM.
         _irq_obj = getattr(memory, '_interrupts', None)
         if _irq_obj is not None:
             _irq_obj.if_reg &= ~0x0001
         memory.write_u16(0x04000208, 0x0001)
-        _cpu_halted = True
-        _halt_reason = "vblank"
+        _hold_state = 'waiting'  # Orthogonal hold state (CPU keeps running events)
+        _in_hold_sequence = True  # We're in a VBlankIntrWait sequence
         return
     elif swi_num == 0x06:  # Div (signed)
         dividend = registers[0]
@@ -362,7 +365,7 @@ def _sync_state_from_cpu(registers, cpsr):
 
 def _interp_fallback(registers, cpsr, max_steps=2000, irq_return_pc=None, _irq_check=None):
     global _interp_cpu
-    global _cpu_halted, _halt_reason, _swi_lr, _swi_caller_pc
+    global _cpu_halted, _hold_state, _in_hold_sequence, _halt_reason, _swi_lr, _swi_caller_pc
     _sync_state_to_cpu(registers, cpsr)
     _step_count = 0
     _cycle_count = 0
@@ -400,6 +403,10 @@ def _interp_fallback(registers, cpsr, max_steps=2000, irq_return_pc=None, _irq_c
         _c = _interp_cpu.step()
         _step_count += 1
         _cycle_count += _c
+        # F603: charge timers per-step in fallback path to avoid batch-lump
+        # overcharging when the last instruction of a batch is a timer-enable store
+        if 'timers_instance' in globals() and timers_instance is not None:
+            timers_instance.step(_c)
         # Yield periodically to allow IRQ delivery
         if _step_count > 0 and _step_count % _YIELD_INTERVAL == 0:
             break
@@ -445,15 +452,29 @@ def _interp_fallback(registers, cpsr, max_steps=2000, irq_return_pc=None, _irq_c
     _sync_state_from_cpu(registers, cpsr)
     return _step_count, _cycle_count
 
-def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale=1, max_instrs=10000000, pc_trace=None, trace_n=0, audio_capture=None, watch_reg=None, dump_at=None, hook_file=None):
-    global _cpu_halted
+def _run_game_loop(headless=False, frame_limit=None, screenshot_path=None, scale=1,
+                   max_instrs=10000000, pc_trace=None, trace_n=0, audio_capture=None,
+                   watch_reg=None, dump_at=None, hook_file=None,
+                   poll_events=None,      # Callable returning True to stop (interactive QUIT/F5/F8)
+                   on_frame_end=None,     # Callable for per-frame work (interactive: apu.update, blit, flip, clock.tick)
+                   on_instruction=None,   # Callable(PC) returning True to break (interactive breakpoint hook)
+                   post_loop=None):       # Callable for post-loop cleanup (interactive: save_state, pygame.quit, dump_memory)
+    """Unified main game loop — core engine from run_transpiled (copy A) verbatim.
+    
+    Mode-specific work is parameterized via callbacks:
+    - poll_events: interactive event handling (returns True to stop)
+    - on_frame_end: interactive frame pacing (apu.update, blit, flip, clock.tick)
+    - on_instruction: interactive breakpoint checking (returns True to break inner loop)
+    - post_loop: interactive cleanup (save_state, pygame.quit, dump_memory)
+    
+    Headless defaults: all callbacks None; audio sample capture if audio_capture set.
+    """
+    global _cpu_halted, _hold_state, _in_hold_sequence, _last_rom_pc, _rom_prefetch_hit
     speed_ratio, calibrated_delay, cycles_per_second, gba_hz = calibrate_gba_timing()
-    def ror(v, a):
-        a = a & 31
-        return ((v >> a) | (v << (32 - a))) & 0xFFFFFFFF
     fc = 0; mi = max_instrs; ic = 0
     _irq_return_pc = None
-    _pending_irq_bits = 0
+    _pending_irq_bits = None  # Set by _deliver_irq when an IRQ is delivered
+    _in_hold_sequence = False  # True if we're in a VBlankIntrWait sequence
     _irq_saved_r0 = 0
     _irq_saved_r1 = 0
     _irq_saved_r2 = 0
@@ -478,8 +499,12 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
     _audio_buf = bytearray() if audio_capture else None
     _audio_synth_per_frame = 735
     _cycles_per_scanline = int(gba_hz / 60.0) // 228
-    _cycles_per_frame = _cycles_per_scanline * 228
     _max_inner_stalls = max(50, _cycles_per_scanline // 4)
+    # F609: cycle-accurate scanline phase
+    # HBlank period starts at cycle 1008 of the 1232-cycle scanline (mGBA VIDEO_HDRAW_LENGTH).
+    # HBlank lasts until the END of the scanline (cycle 1231).
+    _hblank_start_offset = 1008
+    _hblank_end_offset = 1232
     __DELIVER_IRQ_BODY__
     # Use module-level hook_manager (created by codegen and attached to memory)
     hook_manager = globals().get('hook_manager')
@@ -509,10 +534,27 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
             if ic >= mi:
                 break
             _inner_stalls = 0
-            _inner_ic_start = ic
             _cycles_this_scanline = 0
+            # F609: reset cycle offset at the START of each scanline
+            ppu_instance._cycle_offset_this_scanline = 0
+            # F648 M1b: reset line charge state at scanline start
+            if memory._dma is not None:
+                memory._dma.reset_line_charge()
+            # F648 M2a: event-queue scaffold — one event per line (line-end@1232)
+            # The event body contains the per-line flush (ppu step_scanline, timer top-up, IRQ delivery)
+            # The 5 drain sites remain at their instruction-boundary positions (M2b will move them)
+            # DEBUG invariant: queue must be empty after line-end fires
+            # F648 M2b: four events in cycle order (minimal form - all no-ops except line-end)
+            _events_this_line = [
+                (0, 'vcount-tick'),
+                (1008, 'hblank'),
+                (1011, 'dma-stall'),
+                (1232, 'line-end'),
+            ]
+            _event_idx = 0
+            _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
             while _cycles_this_scanline < _cycles_per_scanline:
-                if _cpu_halted or getattr(_interp_cpu, '_halted', False) or ic >= mi:
+                if _cpu_halted or _hold_state == 'waiting' or getattr(_interp_cpu, '_halted', False) or ic >= mi:
                     break
                 pc = registers[15]
                 if _trace_file:
@@ -555,6 +597,16 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
                                 _c = _rom_func(registers, cpsr)
                                 ic += 1
                                 _cycles_this_scanline += _c
+                                # F609: update cycle offset AFTER instruction execution
+                                ppu_instance._cycle_offset_this_scanline = _cycles_this_scanline
+                                # F524: drain DMA stall after dispatch charge
+                                if memory._dma is not None:
+                                    for _ch in memory._dma.channels:
+                                        _stall = _ch.drain_stall()
+                                        if _stall > 0:
+                                            _cycles_this_scanline += _stall
+                                            if _has_timers:
+                                                timers_instance.step(_stall)
                                 if _has_timers:
                                     timers_instance.step(_c)
                                 # The redirect path must run the same per-instruction IRQ
@@ -575,8 +627,17 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
                                 _steps = max(1, _steps)
                                 ic += _steps
                                 _cycles_this_scanline += _step_cycles
-                                if _has_timers:
-                                    timers_instance.step(_step_cycles)
+                                # F609: update cycle offset AFTER instruction execution
+                                ppu_instance._cycle_offset_this_scanline = _cycles_this_scanline
+                                # F524: drain DMA stall after _interp_fallback charge
+                                if memory._dma is not None:
+                                    for _ch in memory._dma.channels:
+                                        _stall = _ch.drain_stall()
+                                        if _stall > 0:
+                                            _cycles_this_scanline += _stall
+                                            if _has_timers:
+                                                timers_instance.step(_stall)
+                                # F603: removed lump timer charge (now per-step in _interp_fallback)
                                 if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
                                     _deliver_irq()
                                 if _irq_return_pc is not None:
@@ -590,8 +651,17 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
                             _steps = max(1, _steps)
                             ic += _steps
                             _cycles_this_scanline += _step_cycles
-                            if _has_timers:
-                                timers_instance.step(_step_cycles)
+                            # F609: update cycle offset AFTER instruction execution
+                            ppu_instance._cycle_offset_this_scanline = _cycles_this_scanline
+                            # F524: drain DMA stall after _interp_fallback charge
+                            if memory._dma is not None:
+                                for _ch in memory._dma.channels:
+                                    _stall = _ch.drain_stall()
+                                    if _stall > 0:
+                                        _cycles_this_scanline += _stall
+                                        if _has_timers:
+                                            timers_instance.step(_stall)
+                            # F603: removed lump timer charge (now per-step in _interp_fallback)
                             if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
                                 _deliver_irq()
                             if _irq_return_pc is not None:
@@ -605,12 +675,52 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
                         _steps = max(1, _steps)
                         ic += _steps
                         _cycles_this_scanline += _step_cycles
-                        if _has_timers:
-                            timers_instance.step(_step_cycles)
+                        # F609: update cycle offset AFTER instruction execution
+                        ppu_instance._cycle_offset_this_scanline = _cycles_this_scanline
+                        # F524: drain DMA stall after _interp_fallback charge
+                        if memory._dma is not None:
+                            for _ch in memory._dma.channels:
+                                _stall = _ch.drain_stall()
+                                if _stall > 0:
+                                    _cycles_this_scanline += _stall
+                                    if _has_timers:
+                                        timers_instance.step(_stall)
+                        # F603: removed lump timer charge (now per-step in _interp_fallback)
                         if _irq_return_pc is not None and (registers[15] == _irq_return_pc or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFF) or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFC)):
                             break
                 else:
-                    _c = func(registers, cpsr); ic += 1; _cycles_this_scanline += _c
+                    _c = func(registers, cpsr); ic += 1
+                    # F501-v3: ROM0 instruction-fetch waitstates, once per dispatched
+                    # block. mGBA: fetch = 2 + nonseq + seq of the code's region
+                    # (isa-inlines.h:73-91; tables memory.c:35-40,1686-1725; reset
+                    # WAITCNT, prefetch OFF). LANDED constant 12 ARM /
+                    # 6 Thumb: measured twice (5.59% vs 24.27% baseline); mGBA additive spec
+                    # 14/8 measured WORSE (14.41%) — the pipeline-overlap gap. Constant
+                    # decided by orchestrator-run canaries (see F501-v3 commit message).
+                    # F608: scope ARM 12→2 when pc falls within +32 prefetch window of last block
+                    # mGBA cache.h: prefetch buffer ~32B, sequential fetch ~2-cycle S waitstate
+                    _rom_prefetch_hit = False
+                    if 0x08000000 <= pc < 0x0A000000:
+                        if _last_rom_pc is not None and _t == 0 and _last_rom_pc <= pc < _last_rom_pc + 32:
+                            # Prefetch hit: sequential continuation ONLY when the new pc
+                            # sits inside the ~32B buffer carried from the last block;
+                            # distant back-edges evict it (no lower bound = every return path scoped)
+                            _c += 2  # S-term for sequential ROM fetch
+                            _rom_prefetch_hit = True
+                        else:
+                            _c += 12 if not _t else 6
+                        _last_rom_pc = pc
+                    _cycles_this_scanline += _c
+                    # F609: update cycle offset AFTER instruction execution
+                    ppu_instance._cycle_offset_this_scanline = _cycles_this_scanline
+                    # F524: drain DMA stall after dispatch charge
+                    if memory._dma is not None:
+                        for _ch in memory._dma.channels:
+                            _stall = _ch.drain_stall()
+                            if _stall > 0:
+                                _cycles_this_scanline += _stall
+                                if _has_timers:
+                                    timers_instance.step(_stall)
                     if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
                         _deliver_irq()
                     if _has_timers:
@@ -625,19 +735,86 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
                         _rpc = registers[15]
                         if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
                             _deliver_irq()
-            _deliver_irq()
-            ppu_instance.step_scanline()
-            _deliver_irq()
-            ppu_instance.recapture_window_snapshot()
-            if _has_timers:
-                timers_instance.step(max(0, _cycles_per_scanline - _cycles_this_scanline))
-            if serial_instance is not None:
-                serial_instance.step()
-            ppu_instance.fire_hblank_irq()
-            _deliver_irq()
+                    # Interactive breakpoint hook (on_instruction callback)
+                    if on_instruction is not None:
+                        if on_instruction(pc):
+                            break
+            
+            # F648 M2b: consume-until-next-event loop shape (minimal form)
+            # All events fire at the END of each scanline (matching original M2a behavior)
+            # The queue structure is in place for M2c to move drain sites into it
+            # Fire events in cycle order at scanline boundary
+            while _event_idx < len(_events_this_line):
+                _ev_cycle, _ev_type = _events_this_line[_event_idx]
+                if _ev_type == 'vcount-tick':
+                    # F648 M2b: vcount-tick event - deliver VCount IRQ at line-start
+                    # The shadow counter (_scanline) equals the line ABOUT TO RUN
+                    # Fire when _scanline == LYC + 1 (to match mGBA's vcount becoming LYC)
+                    _lyc = memory.io[5] >> 8  # LYC is bits 8-15 of DISPSTAT
+                    if _lyc + 1 == _scanline:
+                        # Set LYC match bit in DISPSTAT
+                        _dispstat = memory.io[4] | (memory.io[5] << 8)
+                        _dispstat |= 0x0004  # LYC match bit
+                        memory.io[4] = _dispstat & 0xFF
+                        memory.io[5] = (_dispstat >> 8) & 0xFF
+                        # Fire VCount IRQ if enabled
+                        if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.ie_reg & (1 << _irq_obj.IRQ_VCOUNTER)):
+                            _irq_obj.if_reg |= 1 << _irq_obj.IRQ_VCOUNTER
+                            _deliver_irq()
+                    _event_idx += 1
+                    _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
+                elif _ev_type == 'hblank':
+                    # F648 M2c: hblank@1008 event - fire the HBlank IRQ at the HBlank boundary.
+                    # The flag window update (_cycle_offset-driven) is already cycle-correct.
+                    # fire_hblank_irq checks the HBlank IRQ enable bit and fires the IRQ.
+                    # Note: This is called at cycle 1008 (start of HBlank), before step_scanline
+                    # at line-end (cycle 1232). The DRAW-BEFORE-DMA ordering is preserved because
+                    # step_scanline/recapture still happens at line-end, before the DMA writes
+                    # for N+1 land.
+                    ppu_instance.fire_hblank_irq()
+                    _event_idx += 1
+                    _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
+                elif _ev_type == 'dma-stall':
+                    # F648 M2c: dma-stall@1011 event - the M1b charge becomes the event's body.
+                    # The purest relocation: same cycle (1011), same amount (2cy/unit), through the queue's dispatch.
+                    # This moves the charge from the instruction-boundary hooks to the event flow.
+                    if memory._dma is not None:
+                        memory._dma.charge_at_line_start(_cycles_this_scanline)
+                    _event_idx += 1
+                    _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
+                elif _ev_type == 'line-end':
+                    _deliver_irq()
+                    ppu_instance.step_scanline()
+                    _deliver_irq()
+                    ppu_instance.recapture_window_snapshot()
+                    if _has_timers:
+                        timers_instance.step(max(0, _cycles_per_scanline - _cycles_this_scanline))
+                    if serial_instance is not None:
+                        serial_instance.step()
+                    # F648 M2c: fire_hblank_irq moved to hblank@1008 event
+                    _deliver_irq()
+                    # Shape-B hold-host resume point (event boundary):
+                    # After _deliver_irq runs, check if we need to re-hold.
+                    # mGBA HALTCNT semantics: VBlankIntrWait wakes only on VBlank (bit 0).
+                    # If a non-VBlank IRQ woke us up, re-hold until VBlank arrives.
+                    # _pending_irq_bits is set by _deliver_irq when an IRQ is delivered.
+                    if _hold_state is None and _pending_irq_bits is not None and _in_hold_sequence:
+                        # We just woke up (hold was cleared) and we're in a VBlankIntrWait sequence.
+                        # Check if VBlank was delivered.
+                        if not (_pending_irq_bits & (1 << 0)):
+                            # Non-VBlank IRQ delivered (e.g., HBlank). Re-hold.
+                            _hold_state = 'waiting'
+                    _event_idx += 1
+                    _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
         ppu_instance.render_frame()
         if _audio_buf is not None:
             _audio_buf.extend(apu_instance._generate_samples(_audio_synth_per_frame))
+        # Frame-end callback (on_frame_end) or headless audio capture
+        if on_frame_end is not None:
+            on_frame_end()
+        else:
+            # Headless: no audio generation here (only if audio_capture is set, handled above)
+            pass
         fc += 1
         if hook_manager and hook_manager.has_hooks():
             hook_manager.notify_frame(fc)
@@ -647,293 +824,154 @@ def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale
         # PASS by stopping inside the window where the image happened to match.
         print(f"WARNING: instruction cap reached after {fc} frame(s) "
               f"(max_instrs={mi}); capture may be a partial frame", file=sys.stderr)
+    # Epilogue: screenshot (PPU surface, always)
     if screenshot_path:
         import pygame
         surf = ppu_instance.get_surface()
         pygame.image.save(surf, screenshot_path)
+    # Audio capture (headless only)
     if _audio_buf is not None:
         import wave, array
+        # Convention (see apu.py): byte 128 = silence, 128-centered 8-bit unsigned
+        # Convert to 16-bit signed: (b - 128) << 8 maps 128->0, 0->-32768, 255->32512
         _s16 = array.array('h', [((b - 128) << 8) for b in _audio_buf])
         with wave.open(audio_capture, 'wb') as _wav:
             _wav.setnchannels(2)
             _wav.setsampwidth(2)
             _wav.setframerate(44100)
             _wav.writeframes(_s16.tobytes())
+    # Post-loop callback (post_loop) or headless cleanup
+    if post_loop is not None:
+        post_loop()
     _save_sram()
+    if _trace_file:
+        _trace_file.close()
     return fc
 
+def run_transpiled(headless=False, frame_limit=None, screenshot_path=None, scale=1, max_instrs=10000000, pc_trace=None, trace_n=0, audio_capture=None, watch_reg=None, dump_at=None, hook_file=None):
+    """Headless execution wrapper — preserves exact original signature."""
+    return _run_game_loop(
+        headless=headless,
+        frame_limit=frame_limit,
+        screenshot_path=screenshot_path,
+        scale=scale,
+        max_instrs=max_instrs,
+        pc_trace=pc_trace,
+        trace_n=trace_n,
+        audio_capture=audio_capture,
+        watch_reg=watch_reg,
+        dump_at=dump_at,
+        hook_file=hook_file,
+        poll_events=None,
+        on_frame_end=None,
+        on_instruction=None,
+        post_loop=None,
+    )
+
 def run_with_pygame(headless=False, frame_limit=None, screenshot_path=None, scale=1, dump_memory=None, dump_region=None, load_state=None, save_state=None, hook_file=None, pc_trace=None, trace_n=0, max_instrs=10000000, watch_reg=None, dump_at=None):
-    global _cpu_halted
-    # Use module-level hook_manager (created by codegen and attached to memory)
-    hook_manager = globals().get('hook_manager')
-    if hook_file and not hook_manager:
-        print("Warning: hook_file provided but hook_manager not initialized", file=sys.stderr)
-    if hook_file and hook_manager:
-        # Load and execute hook script
-        try:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("hook_script", hook_file)
-            hook_module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(hook_module)
-            # Call setup_hooks if it exists
-            if hasattr(hook_module, 'setup_hooks'):
-                # Remove hook_manager from globals to avoid duplicate argument
-                _hook_globals = {k: v for k, v in globals().items() if k != 'hook_manager'}
-                hook_module.setup_hooks(hook_manager, **_hook_globals)
-                print(f"Hooks loaded from: {hook_file}")
-        except Exception as e:
-            print(f"Warning: Failed to load hooks from {hook_file}: {e}", file=sys.stderr)
-    trace_file = None
-    if pc_trace:
-        trace_file = open(pc_trace, "w")
-    trace_count = 0
-    _watch_reg_idx = None
-    _watch_reg_prev = None
-    if watch_reg:
-        _reg_map = {'r0': 0, 'r1': 1, 'r2': 2, 'r3': 3, 'r4': 4, 'r5': 5, 'r6': 6, 'r7': 7, 'r8': 8, 'r9': 9, 'r10': 10, 'r11': 11, 'r12': 12, 'sp': 13, 'lr': 14, 'pc': 15}
-        _watch_reg_idx = _reg_map.get(watch_reg.lower())
-        if _watch_reg_idx is None:
-            print(f"Unknown register: {watch_reg}", file=sys.stderr)
-    _dump_target_pc = None
-    _dump_region_name = None
-    _dump_done = False
-    if dump_at:
-        _parts = dump_at.split(':')
-        _dump_target_pc = int(_parts[0], 0)
-        _dump_region_name = _parts[1] if len(_parts) > 1 else 'iwram'
-    _irq_return_pc = None
-    _pending_irq_bits = 0
-    _irq_saved_r0 = 0
-    _irq_saved_r1 = 0
-    _irq_saved_r2 = 0
-    _irq_saved_r3 = 0
-    _irq_saved_r12 = 0
-    __DELIVER_IRQ_BODY__
-    _load_sram()
-    running = True
-    fc = 0; mi = max_instrs; ic = 0
-    while running and ic < mi and fc < (frame_limit or 10000):
-        if not headless:
-            for e in pygame.event.get():
-                if e.type == pygame.QUIT: running = False
-                # Handle save state hotkeys: F5=save, F8=load
-                elif e.type == pygame.KEYDOWN:
-                    if e.key == pygame.K_F5 and save_state_mgr:
-                        # Save state to default file or provided path
-                        save_path = save_state if save_state else "save_state.json"
-                        print(f"Saving state to: {save_path}")
-                        if save_state_mgr.save(save_path):
-                            print(f"State saved successfully")
-                        else:
-                            print(f"Warning: Failed to save state to {save_path}", file=sys.stderr)
-                    elif e.key == pygame.K_F8 and save_state_mgr:
-                        # Load state from default file or provided path
-                        load_path = load_state if load_state else "save_state.json"
-                        print(f"Loading state from: {load_path}")
-                        if save_state_mgr.load(load_path):
-                            print(f"State loaded successfully")
-                        else:
-                            print(f"Warning: Failed to load state from {load_path}", file=sys.stderr)
-        # Execute instructions for this frame, stepping PPU scanlines
-        # Each scanline: run a batch of instructions, then advance VCount + fire HBlank DMA
-        _cycles_per_scanline = int(gba_hz / 60.0) // 228
-        max_inner_stalls = max(50, _cycles_per_scanline // 4)
-        _dt_arm = dispatch_table_arm
-        _dt_thumb = dispatch_table_thumb
-        _has_timers = timers_instance is not None
-        for _scanline in range(228):
-            if ic >= mi:
-                break
-            inner_loop_stalls = 0
-            _inner_ic_start = ic
-            _cycles_this_scanline = 0
-            while _cycles_this_scanline < _cycles_per_scanline:
-                if _cpu_halted or ic >= mi:
-                    break
-                pc = registers[15]
-                _t = cpsr.get('t', 0)
-                idx = (pc - 0x08000000) >> (1 if _t else 2)
-                _dt = _dt_thumb if _t else _dt_arm
-                func = _dt.get(idx)
-                if func is None:
-                    # PC not in dispatch table - could be IWRAM/EWRAM code or unknown ROM address
-                    # If PC is NOT in ROM range, execute one CPU step directly and continue
-                    # This prevents infinite fallback loops for IWRAM code
-                    if not (0x08000000 <= pc < 0x0A000000):
-                        # Check if PC is in IWRAM/EWRAM range and has a redirectable alias
-                        _redirect_target = None
-                        if 0x03000000 <= pc < 0x03008000:  # IWRAM
-                            _alias = iwram_alias_redirect.get(pc)
-                            if _alias is not None:
-                                _redirect_target = _alias[0]  # ROM source address
-                        elif 0x02000000 <= pc < 0x02040000:  # EWRAM
-                            _alias = iwram_alias_redirect.get(pc)
-                            if _alias is not None:
-                                _redirect_target = _alias[0]  # ROM source address
-                        
-                        if _redirect_target is not None:
-                            # Redirect to ROM source and call generated function
-                            _rom_idx = (_redirect_target - 0x08000000) >> (1 if _t else 2)
-                            _rom_func = _dt.get(_rom_idx)
-                            if _rom_func is not None:
-                                _c = _rom_func(registers, cpsr)
-                                ic += 1
-                                _cycles_this_scanline += _c
-                                if _has_timers:
-                                    timers_instance.step(_c)
-                                # The redirect path must run the same per-instruction IRQ
-                                # detection as the ROM path below: a ROM that raises IE from
-                                # IWRAM (isr.gba writes IE there) would otherwise not have its
-                                # IRQ delivered until the next scanline boundary — one
-                                # instruction late for the flag read that follows it.
-                                if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
-                                    _deliver_irq()
-                                if _irq_return_pc is not None:
-                                    _rpc = registers[15]
-                                    if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
-                                        _deliver_irq()
-                            else:
-                                # Generated function not found: fall back to interpreter
-                                _budget = max(1, _cycles_per_scanline - _cycles_this_scanline)
-                                _steps, _step_cycles = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc, _irq_check=_deliver_irq)
-                                _steps = max(1, _steps)
-                                ic += _steps
-                                _cycles_this_scanline += _step_cycles
-                                if _has_timers:
-                                    timers_instance.step(_step_cycles)
-                                if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
-                                    _deliver_irq()
-                                if _irq_return_pc is not None:
-                                    _rpc = registers[15]
-                                    if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
-                                        _deliver_irq()
-                        else:
-                            # No redirectable alias: batch execute via fallback interpreter
-                            _budget = max(1, _cycles_per_scanline - _cycles_this_scanline)
-                            _steps, _step_cycles = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc, _irq_check=_deliver_irq)
-                            _steps = max(1, _steps)
-                            ic += _steps
-                            _cycles_this_scanline += _step_cycles
-                            if _has_timers:
-                                timers_instance.step(_step_cycles)
-                            if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
-                                _deliver_irq()
-                            if _irq_return_pc is not None:
-                                _rpc = registers[15]
-                                if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
-                                    _deliver_irq()
+    """Interactive pygame wrapper — preserves original signature, fixes broken globals (D4)."""
+    import pygame
+    # Initialize pygame (fixes broken interactive path — D4)
+    pygame.init()
+    # Guard mixer init for headless/dummy audio environments (C2 D4)
+    try:
+        pygame.mixer.init()
+    except pygame.error as e:
+        print(f"Warning: Audio unavailable ({e}), running without sound", file=sys.stderr)
+    # Set up display surface and clock (fixes D4 undefined globals)
+    screen = pygame.display.set_mode((240 * scale, 160 * scale))
+    clock = pygame.time.Clock()
+    # Module-level save_state_mgr (from codegen)
+    save_state_mgr = globals().get('save_state_mgr')
+    
+    # Define interactive callbacks
+    def _poll_events():
+        """Handle pygame events — returns True to stop."""
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT:
+                return True
+            # Handle save state hotkeys: F5=save, F8=load
+            elif e.type == pygame.KEYDOWN:
+                if e.key == pygame.K_F5 and save_state_mgr:
+                    save_path = save_state if save_state else "save_state.json"
+                    print(f"Saving state to: {save_path}")
+                    if save_state_mgr.save(save_path):
+                        print(f"State saved successfully")
                     else:
-                        # ROM address not in dispatch table - use fallback interpreter
-                        _budget = max(1, _cycles_per_scanline - _cycles_this_scanline)
-                        _steps, _step_cycles = _interp_fallback(registers, cpsr, max_steps=_budget, irq_return_pc=_irq_return_pc, _irq_check=_deliver_irq)
-                        _steps = max(1, _steps)
-                        ic += _steps
-                        _cycles_this_scanline += _step_cycles
-                        if _has_timers:
-                            timers_instance.step(_step_cycles)
-                        if _irq_return_pc is not None and (registers[15] == _irq_return_pc or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFF) or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFC)):
-                            break
-                    continue
-                _c = func(registers, cpsr); ic += 1; _cycles_this_scanline += _c
-                if _irq_obj is not None and _irq_obj.ime_reg and (_irq_obj.if_reg & _irq_obj.ie_reg):
-                    _deliver_irq()
-                if _has_timers:
-                    timers_instance.step(_c)
-                _cur_w = registers[_watch_reg_idx] if _watch_reg_idx is not None else None
-                if pc_trace and trace_file and (_watch_reg_idx is None or _cur_w != _watch_reg_prev):
-                    trace_file.write(f"{ic:08d} PC=0x{registers[15]:08X} R0={registers[0]:08X} R1={registers[1]:08X} R2={registers[2]:08X} R3={registers[3]:08X} R14={registers[14]:08X}\n")
-                    _watch_reg_prev = _cur_w
-                if dump_at and not _dump_done and pc == _dump_target_pc:
-                    _regions = {'ewram': memory.ewram, 'iwram': memory.iwram, 'vram': memory.vram, 'palette': memory.palette, 'oam': memory.oam}
-                    _rd = _regions.get(_dump_region_name, memory.iwram)
-                    with open(f'/tmp/dump_{_dump_region_name}_at_{pc:08X}.bin', 'wb') as _df:
-                        _df.write(bytes(_rd))
-                    print(f"Dumped {_dump_region_name} ({len(_rd)} bytes) at PC=0x{pc:08X}", flush=True)
-                    _dump_done = True
-                if trace_n > 0 and trace_count < trace_n:
-                    print(f"{ic:08d} PC=0x{registers[15]:08X} R0={registers[0]:08X} R1={registers[1]:08X} R2={registers[2]:08X} R3={registers[3]:08X}")
-                    trace_count += 1
-                if registers[15] == pc:
-                    inner_loop_stalls += 1
-                    if inner_loop_stalls > max_inner_stalls:
-                        break
-                else:
-                    inner_loop_stalls = 0
-                if _irq_return_pc is not None:
-                    _rpc = registers[15]
-                    if _rpc == _irq_return_pc or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFF) or _rpc == ((_irq_return_pc + 4) & 0xFFFFFFFC) or _rpc == ((_irq_return_pc + 2) & 0xFFFFFFFF):
-                        _deliver_irq()
-                if hook_manager and hook_manager.has_hooks():
-                    if hook_manager.check_hooks(registers[15], 'instruction'):
-                        print("Execution paused at breakpoint")
-                        break
-            _deliver_irq()
-            ppu_instance.step_scanline()
-            _deliver_irq()
-            ppu_instance.recapture_window_snapshot()
-            if _has_timers:
-                timers_instance.step(max(0, _cycles_per_scanline - _cycles_this_scanline))
-            if serial_instance is not None:
-                serial_instance.step()
-            ppu_instance.fire_hblank_irq()
-            _deliver_irq()
-        # Render the completed frame
-        ppu_instance.render_frame()
-        # Update APU audio
-        if apu_instance: apu_instance.update()
+                        print(f"Warning: Failed to save state to {save_path}", file=sys.stderr)
+                elif e.key == pygame.K_F8 and save_state_mgr:
+                    load_path = load_state if load_state else "save_state.json"
+                    print(f"Loading state from: {load_path}")
+                    if save_state_mgr.load(load_path):
+                        print(f"State loaded successfully")
+                    else:
+                        print(f"Warning: Failed to load state from {load_path}", file=sys.stderr)
+        return False
+    
+    def _on_frame_end():
+        """Interactive frame pacing — APU update, blit, flip, clock.tick."""
+        if apu_instance:
+            apu_instance.update()
         surf = ppu_instance.get_surface()
         screen.blit(pygame.transform.scale(surf, (240 * scale, 160 * scale)), (0, 0))
-        if not headless: pygame.display.flip()
-        clock.tick(60); fc += 1
-        # Notify frame hooks
+        pygame.display.flip()
+        clock.tick(60)
+    
+    def _on_instruction(pc):
+        """Interactive breakpoint check — returns True to break inner loop."""
+        hook_manager = globals().get('hook_manager')
         if hook_manager and hook_manager.has_hooks():
-            hook_manager.notify_frame(fc)
-        if frame_limit and fc >= frame_limit: break
-    if ic >= mi and (frame_limit is None or fc < frame_limit):
-        # See the same warning in run_transpiled: a cap that ends the run early makes the
-        # capture a partial state, which can read as a PASS that the ROM does not deserve.
-        print(f"WARNING: instruction cap reached after {fc} frame(s) "
-              f"(max_instrs={mi}); capture may be a partial frame", file=sys.stderr)
-    if screenshot_path:
-        pygame.image.save(screen, screenshot_path)
-        print(f"Screenshot: {screenshot_path}")
+            if hook_manager.check_hooks(pc, 'instruction'):
+                print("Execution paused at breakpoint")
+                return True
+        return False
     
-    # Save state if requested
-    if save_state and save_state_mgr:
-        print(f"Saving state to: {save_state}")
-        if save_state_mgr.save(save_state):
-            print(f"State saved successfully")
-        else:
-            print(f"Warning: Failed to save state to {save_state}", file=sys.stderr)
-    
-    pygame.mixer.quit()
-    pygame.quit()
-    
-    # Dump memory if requested
-    if dump_memory:
-        with open(dump_memory, 'wb') as f:
-            if dump_region:
-                # Map region name to memory array
-                regions = {
-                    'ewram': memory.ewram,
-                    'iwram': memory.iwram,
-                    'vram': memory.vram,
-                    'palette': memory.palette,
-                    'oam': memory.oam
-                }
-                region_data = regions.get(dump_region, memory.ewram)
-                f.write(bytes(region_data))
+    def _post_loop():
+        """Interactive cleanup — save_state, pygame.quit, dump_memory."""
+        if save_state and save_state_mgr:
+            print(f"Saving state to: {save_state}")
+            if save_state_mgr.save(save_state):
+                print(f"State saved successfully")
             else:
-                # Default: dump full EWRAM (256KB)
-                f.write(bytes(memory.ewram))
-        print(f"Memory dump written to: {dump_memory}")
+                print(f"Warning: Failed to save state to {save_state}", file=sys.stderr)
+        try:
+            pygame.mixer.quit()
+        except pygame.error:
+            pass  # Mixer may not have been initialized
+        pygame.quit()
+        if dump_memory:
+            with open(dump_memory, 'wb') as f:
+                if dump_region:
+                    regions = {
+                        'ewram': memory.ewram,
+                        'iwram': memory.iwram,
+                        'vram': memory.vram,
+                        'palette': memory.palette,
+                        'oam': memory.oam
+                    }
+                    region_data = regions.get(dump_region, memory.ewram)
+                    f.write(bytes(region_data))
+                else:
+                    f.write(bytes(memory.ewram))
+            print(f"Memory dump written to: {dump_memory}")
     
-    if trace_file:
-        trace_file.close()
-        print(f"PC trace written to: {pc_trace} ({ic} instructions)")
-    
-    _save_sram()
-    return fc
+    return _run_game_loop(
+        headless=headless,
+        frame_limit=frame_limit,
+        screenshot_path=screenshot_path,
+        scale=scale,
+        max_instrs=max_instrs,
+        pc_trace=pc_trace,
+        trace_n=trace_n,
+        audio_capture=None,  # Interactive mode doesn't capture audio
+        watch_reg=watch_reg,
+        dump_at=dump_at,
+        hook_file=hook_file,
+        poll_events=_poll_events,
+        on_frame_end=_on_frame_end,
+        on_instruction=_on_instruction,
+        post_loop=_post_loop,
+    )
 
 if __name__ == "__main__":
     import argparse

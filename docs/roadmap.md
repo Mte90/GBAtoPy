@@ -11,7 +11,7 @@
 
 GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files playable with pygame. NOT an emulator — the output is human-readable Python source code that can be read, modified, and extended.
 
-**Test suite:** 828 Python tests PASS (2 skipped) · 266 Rust tests PASS · L3 Visual: 74 PASS / 15 MARGINAL / 0 FAIL / 2 INCONCLUSIVE (run_20261125_094739.json).
+**Test suite:** 828 Python tests PASS (2 skipped) · 266 Rust tests PASS · L3 Visual: 79 PASS / 12 MARGINAL / 0 FAIL / 0 INCONCLUSIVE (run_20261129_064616.json).
 
 ---
 
@@ -83,7 +83,7 @@ GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files 
 | Noise channel (CH4) | Implemented | Unverified against hardware spectrum |
 | FIFO A/B DMA | Implemented | helloAudio PASS (0% diff), song PASS (1.12% diff), rates PASS (3.65% diff) |
 | MIDI synthesis | REMOVED | Handlers 0x1B-0x24 removed as dead code in F181 |
-| Automated audio testing | DONE | F186 added spectral comparison harness (commit a03951d); F341 added test runner (commit 9c1c110) |
+| Automated audio testing | EXISTS (opt-in, honest baseline 4 PASS / 0 FAIL / 7 SKIP) | F186 spectral harness (a03951d); F341 runner (9c1c110); F638/F640 repair (c782329) — the '50% fidelity gap' was a harness artifact (capture pipeline broken + codec rail bug), never real; speaking ROMs pass at 0.77-7.01% |
 
 **Note:** Audio spectral comparison harness exists (compare_audio.py --spectral, F186 commit a03951d; run_audio_tests.py, F341 commit 9c1c110). helloAudio/song/rates PASS based on visual output; audio spectrum validation pending.
 
@@ -148,15 +148,13 @@ Failed: 0
 
 ### Visual Verification (ScreenshotGolden vs mGBA)
 ```
-Total: 91 ROMs (2026-11-25 verification)
-L3 PASS: 74
-L3 MARGINAL: 15
+Total: 91 ROMs (2026-11-28 verification)
+L3 PASS: 79
+L3 MARGINAL: 12
 L3 FAIL: 0
-L3 INCONCLUSIVE: 2
+L3 INCONCLUSIVE: 0
 SKIP: 0
 ```
-
-**Note**: All 91 ROMs verified at L3 (visual comparison). Zero SKIP per zero-skip policy. PASS ≤5% pixel diff; MARGINAL 5–30%. For current counts and root causes, see [`test-roms.md`](reference/test-roms.md).
 
 ### Golden Screenshot Coverage Audit (2026-10-03, updated 2026-11-04)
 - **Total f60 golden files**: 91 in `test-reports/goldens/`
@@ -205,7 +203,7 @@ SKIP: 0
 - **Windows/Alpha Blending/Mosaic**: IMPLEMENTED (window_midframe verified; sprite-hmosaic MARGINAL 10.99%)
 - **Sprite rendering**: Implemented; sprite-hmosaic MARGINAL 10.99%, proposal_proposal-demo MARGINAL 7.94% (phase-class band shift, F501)
 - **Audio synthesis**: Infrastructure exists, some verification (helloAudio PASS 0% diff, song PASS 1.12% diff, rates PASS 3.65% diff)
-- **RTC**: Implemented (rtc-demo.gba PASS)
+- **RTC**: NOT instantiated in codegen (rtc.py exists but never used; rtc-demo's PASS is a ROM-data artifact — its RTC registers live at ROM 0x08000100, not MMIO)
 - **Per-instruction IRQ delivery**: IMPLEMENTED (irq_delay MARGINAL 6.35%, F501 clock-class)
 - **Automated ScreenshotGolden**: 91 goldens in `test-reports/goldens/` (glob-driven); 31 additional agb_* config entries allowlist-gated pending devkitARM
 

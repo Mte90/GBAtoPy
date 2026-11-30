@@ -1,7 +1,7 @@
 
     def _deliver_irq():
         nonlocal _irq_return_pc, _pending_irq_bits, _irq_saved_r0, _irq_saved_r1, _irq_saved_r2, _irq_saved_r3, _irq_saved_r12
-        global _cpu_halted, _halt_reason, _swi_lr, _swi_caller_pc
+        global _cpu_halted, _hold_state, _halt_reason, _swi_lr, _swi_caller_pc
         _irq = getattr(memory, '_interrupts', None)
         if _irq is None:
             return
@@ -29,8 +29,34 @@
                     if not _ime_live and _swi_caller_pc is not None:
                         registers[15] = _swi_caller_pc
                         _swi_caller_pc = None
+        # Shape-B hold-host: _hold_state is orthogonal to _cpu_halted
+        # When _hold_state == 'waiting' (SWI-0x05), wake on ANY delivered IRQ (mGBA gba.c:1033-1046)
+        _just_woke_from_hold = False
+        if _hold_state == 'waiting':
+            _delivered = _irq.if_reg & _irq.ie_reg
+            if _delivered:  # Wake on ANY delivered bit (mirrors _halt_reason == "any" branch)
+                _pending_irq_bits = _delivered  # Remember what woke us up (for resume point re-hold decision)
+                _hold_state = None  # Clear hold (ROM return) — re-hold logic in epilogue below
+                if _delivered & (1 << 0):
+                    _in_hold_sequence = False  # VBlank delivered, end VBlankIntrWait sequence
+                # THE GATE-WAKE BOOKKEEPING (fk fix): at the gate wake, perform delivery-section
+                # bookkeeping BEFORE the chain executes. This is the coupled pair with the resume
+                # path — without this, the IRQ-mode bank leaks into user-mode every frame
+                # (the 99.3% blank class at fantasy-knight).
+                _irq_return_pc = registers[15]  # Frozen stub PC = resume anchor
+                _cpsr_int = _cpsr_to_int(cpsr)
+                cpsr['spsr_irq'] = _cpsr_int
+                _irq_saved_r0 = registers[0]
+                _irq_saved_r1 = registers[1]
+                _irq_saved_r2 = registers[2]
+                _irq_saved_r3 = registers[3]
+                _irq_saved_r12 = registers[12]
+                _just_woke_from_hold = True  # Signal: skip resume path, go to delivery
+            # else: keep waiting (events continue, no instructions run)
         # Do NOT return early if CPU was just woken up - continue to deliver the IRQ
-        if _irq_return_pc is not None:
+        # THE RESUME PATH fires at the stub re-hold drain (PC == _irq_return_pc), NOT at gate wake.
+        # _just_woke_from_hold signals that we're at gate wake and should skip the resume path.
+        if _irq_return_pc is not None and not _just_woke_from_hold:
             _bx_lr_return = (registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFF) or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFC) or registers[15] == ((_irq_return_pc + 2) & 0xFFFFFFFF))
             if registers[15] != _irq_return_pc and not _bx_lr_return:
                 return
@@ -63,6 +89,8 @@
             if _swi_caller_pc is not None:
                 registers[15] = _swi_caller_pc
                 _swi_caller_pc = None
+                # Re-hold decision moves to game_loop resume point (event boundary)
+                # _pending_irq_bits is available to the resume point for the decision
             elif _bx_lr_return:
                 registers[15] = _resume_pc
             return

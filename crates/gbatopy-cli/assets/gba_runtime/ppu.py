@@ -254,11 +254,12 @@ class PPU:
             return
         
         # Render normal (non-rotated) sprite
-        # Calculate base tile address in VRAM (OBJ char base = 0x06010000)
-        # 4BPP tiles: 32 bytes each (8x8 pixels × 4 bits)
-        # 8BPP tiles: 64 bytes each (8x8 pixels × 8 bits)
-        vram_base = 0x06010000
-        tile_size = 32 if color_mode == 0 else 64
+        # Calculate base tile address in VRAM (OBJ char base = 0x06010000 per mGBA BASE_TILE)
+        # mGBA uses 32-byte units for tile addressing regardless of color mode:
+        # - 4BPP: 32 bytes per tile (8x8 pixels × 4 bits / 8)
+        # - 8BPP: 32-byte chunks (tile index refers to 32-byte units, not 64-byte tiles)
+        vram_base = 0x06010000  # mGBA BASE_TILE = 0x00010000 → physical 0x06010000
+        tile_size = 32  # mGBA uses 32-byte units for both 4BPP and 8BPP
         
         # VRAM tile addressing - DISPCNT bit 6 controls OBJ character VRAM mapping
         #   1D mapping (bit 6 == 1): tiles are linear, stride = sprite width in tiles
@@ -397,9 +398,10 @@ class PPU:
         cx = width / 2
         cy = height / 2
         
-        # VRAM tile addressing - OBJ char base is 0x06010000
-        vram_base = 0x06010000
-        tile_size = 32
+        # VRAM tile addressing - OBJ char base is 0x06010000 per mGBA BASE_TILE
+        # mGBA uses 32-byte units for tile addressing regardless of color mode
+        vram_base = 0x06010000  # mGBA BASE_TILE = 0x00010000 → physical 0x06010000
+        tile_size = 32  # mGBA uses 32-byte units for both 4BPP and 8BPP
         if self.obj_character_vram_mapping:
             tiles_per_row = width // 8
         else:
@@ -607,6 +609,12 @@ class PPU:
         # Per-scanline OBJ mosaic snapshots for mid-frame MOSAIC register changes.
         # Each entry is (h_size, v_size) tuple for that scanline's sprite rendering.
         self._obj_mosaic_snapshots = [(1, 1)] * self.screen_height
+
+        # Per-scanline BG scroll snapshots (SC0X/SC0Y) for VCount IRQ updates.
+        # Games write scroll registers mid-frame via VCount IRQ; the renderer must
+        # read the latched per-row values, not the frame-start constants.
+        self._bg_hofs_snapshots = [None] * self.screen_height
+        self._bg_vofs_snapshots = [None] * self.screen_height
 
         # BG configurations (per layer)
         self.bg_priority = [0] * 4
@@ -1090,8 +1098,18 @@ class PPU:
                 # VBlank bit: set when vcount >= 160 (VBlank period)
                 if self.vcount >= self.screen_height:
                     dispstat |= 0x0001
-                # HBlank bit: 0 in our scanline-based model (ROM runs between scanline steps)
-                # LYC match bit: set when vcount == lyc
+                # HBlank bit: cycle-accurate (F609)
+                # HBlank period starts at cycle 1006 of the 1232-cycle scanline.
+                # HBlank lasts until the END of the scanline (cycle 1231).
+                # During the visible period (cycles 0-1005), HBlank=0.
+                # During HBlank (cycles 1006-1231), HBlank=1.
+                cycle_offset = getattr(self, '_cycle_offset_this_scanline', 0)
+                if 1006 <= cycle_offset:
+                    dispstat |= 0x0002
+                # LYC match bit: cycle-accurate (F609)
+                # VCount flag is set at cycle 111 of the scanline, not at the end.
+                # This matches mGBA's behavior where the VCount IRQ fires at cycle 111.
+                cycle_offset = getattr(self, '_cycle_offset_this_scanline', 0)
                 if self.vcount == self.lyc:
                     dispstat |= 0x0004
                 # Preserve IRQ enable bits from io[] (VBlank IRQ=3, HBlank IRQ=4, VCount IRQ=5)
@@ -1598,7 +1616,10 @@ class PPU:
             dispstat = 0
             if vblank_current:
                 dispstat |= 0x0001
-            # HBlank bit: 0 in our scanline-based model
+            # HBlank bit: reflect hblank phase based on cycle_offset
+            cycle_offset = getattr(self, '_cycle_offset_this_scanline', 0)
+            if 1008 <= cycle_offset < 1232:
+                dispstat |= 0x0002
             # Update LYC match bit (VCount compare) - read from memory.io[5]
             lyc_value = self.memory.io[5] & 0xFF
             if self.vcount == lyc_value:
@@ -1637,6 +1658,19 @@ class PPU:
             # space), so the snapshot was always (1, 1) — OBJ mosaic never fired
             # through this path.
             self._obj_mosaic_snapshots[self.vcount] = (self.obj_mosaic_h, self.obj_mosaic_v)
+
+            # Snapshot BG scroll offsets (SC0X/SC0Y) for the CURRENT scanline.
+            # ROMs write these registers per text-row via VCount IRQ; the mode 0
+            # renderer must read the latched per-row values, not the frame-start
+            # constants. Mirror the backdrop/affine snapshot pattern.
+            try:
+                self._bg_hofs_snapshots[self.vcount] = tuple(self.bg_hofs)
+                self._bg_vofs_snapshots[self.vcount] = tuple(self.bg_vofs)
+            except (IndexError, KeyError, ValueError) as e:
+                if _DEBUG_PPU:
+                    raise RuntimeError(f"PPU error at scanline {self.vcount} scroll snapshot: {e}") from e
+                self._bg_hofs_snapshots[self.vcount] = None
+                self._bg_vofs_snapshots[self.vcount] = None
 
         # Mode 2 renders BEFORE the HBlank DMA fires: mGBA's _startHblank draws
         # the scanline first (video.c:213-214, drawScanline) and THEN runs the
@@ -1679,7 +1713,10 @@ class PPU:
         dispstat = 0
         if self.vblank:
             dispstat |= 0x0001
-        # HBlank bit: 0 in our scanline-based model
+        # HBlank bit: reflect hblank phase based on cycle_offset
+        cycle_offset = getattr(self, '_cycle_offset_this_scanline', 0)
+        if 1008 <= cycle_offset < 1232:
+            dispstat |= 0x0002
         lyc_value = self.memory.io[5] & 0xFF
         if old_vcount == lyc_value:
             dispstat |= 0x0004
@@ -1716,7 +1753,10 @@ class PPU:
             next_dispstat = 0
             if next_vblank:
                 next_dispstat |= 0x0001
-            # HBlank bit: 0 in our scanline-based model
+            # HBlank bit: reflect hblank phase based on cycle_offset
+            cycle_offset = getattr(self, '_cycle_offset_this_scanline', 0)
+            if 1008 <= cycle_offset < 1232:
+                next_dispstat |= 0x0002
             # LYC match bit
             if next_vcount == self.lyc:
                 next_dispstat |= 0x0004
@@ -1896,10 +1936,17 @@ class PPU:
         second_target_framebuffer = self.second_target_framebuffer
         second_target_layer = self.second_target_layer
         layer_origin = self.layer_origin
-        bg_hofs = self.bg_hofs
-        bg_vofs = self.bg_vofs
+
+        # Per-scanline scroll snapshots for VCount IRQ updates.
+        # Read these inside the y-loop instead of frame-constant bg_hofs/bg_vofs.
+        bg_hofs_snapshots = self._bg_hofs_snapshots
+        bg_vofs_snapshots = self._bg_vofs_snapshots
 
         for y in range(screen_height):
+            # Per-scanline scroll offsets (latched via VCount IRQ).
+            # Mirror the backdrop snapshot pattern: read per-row, not frame-constant.
+            bg_hofs_row = bg_hofs_snapshots[y] if bg_hofs_snapshots[y] is not None else self.bg_hofs
+            bg_vofs_row = bg_vofs_snapshots[y] if bg_vofs_snapshots[y] is not None else self.bg_vofs
             for x in range(screen_width):
                 if win_active:
                     layer_enable = self._get_window_layer_enable(x, y)
@@ -1918,8 +1965,8 @@ class PPU:
                         mx, my = self._apply_mosaic(x, y, is_obj=False, bg=bg)
                     else:
                         mx, my = x, y
-                    tile_x = (mx + bg_hofs[bg]) & 0xFF
-                    tile_y = (my + bg_vofs[bg]) & 0xFF
+                    tile_x = (mx + bg_hofs_row[bg]) & 0xFF
+                    tile_y = (my + bg_vofs_row[bg]) & 0xFF
 
                     tilemap_x = tile_x >> 3
                     tilemap_y = tile_y >> 3
