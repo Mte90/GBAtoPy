@@ -344,6 +344,10 @@ pub fn generate_python_code(
         code.push_str("dma_instance = DMA()\n");
         code.push_str("dma_instance.attach_memory(memory)\n");
         code.push_str("memory.attach_dma(dma_instance)\n");
+        // Wire DMA to APU for audio FIFO transfers (gated on audio to avoid NRE when apu_instance=None)
+        if flags.audio {
+            code.push_str("dma_instance.attach_apu(apu_instance)\n");
+        }
         if flags.irq {
             code.push_str("dma_instance.attach_interrupts(interrupts_instance)\n");
         }

@@ -1,8 +1,14 @@
 # GBAtoPy Performance Benchmarks
 
-## Baseline Snapshot (2026-11-20)
+## Baseline Snapshot (2026-12-02)
 
 **Purpose:** Record transpile and runtime performance baseline for regression detection.
+
+**Re-run this report:**
+```bash
+python3 scripts/verify/bench.py --runs 3 > docs/report/benchmarks.md
+```
+Re-run when codegen size/time changes materially — e.g. after the F671-pair lands.
 
 **Important:** These are **snapshot** values. Run-to-run variance is expected and must be understood before treating a delta as a regression. See "Variance Measurement" below.
 
@@ -47,24 +53,31 @@ python3 scripts/verify/bench.py --runs 5
 
 | ROM | Transpile (s) | Runtime (s) | Lines |
 |-----|---------------|-------------|-------|
-| stripes | 0.006 | 50.417 | 10,844 |
-| mode2 | 0.008 | 48.644 | 12,420 |
-| dynamic-isometric | 0.495 | 8.471 | 401,192 |
-| the-purple-night | 1.628 | 19.202 | 943,953 |
+| stripes | 0.006 | 2.315 | 11,412 |
+| mode2 | 0.008 | 12.018 | 13,112 |
+| dynamic-isometric | 0.520 | 7.837 | 419,551 |
+| the-purple-night | 1.676 | 15.839 | 984,374 |
 
 **Total benchmark time:** ~392s (6.5 min) for 4 ROMs × 3 runs each.
 
 ### Variance Analysis (stripes, 3 runs)
 
 **Transpile variance:**
-- min=0.005s, max=0.009s, median=0.006s
-- Range: 0.004s (66.7% of median)
+- min=0.005s, max=0.006s, median=0.006s
+- Range: 0.001s (16.7% of median)
 
 **Runtime variance:**
-- min=49.715s, max=51.360s, median=50.417s
-- Range: 1.645s (3.3% of median)
+- min=2.293s, max=2.401s, median=2.315s
+- Range: 0.108s (4.7% of median)
 
-**Interpretation:** Runtime has ~3% natural variance. A delta <3% is likely noise. Use the median as baseline, not min or max.
+**Interpretation:** Runtime has ~5% natural variance. A delta <5% is likely noise. Use the median as baseline, not min or max.
+
+**Deltas vs 2026-11-20 snapshot:**
+- stripes: runtime 50.417s → 2.315s (⬇️ 95.4% — runtime path changed significantly)
+- mode2: runtime 48.644s → 12.018s (⬇️ 75.3% — runtime path changed significantly)
+- dynamic-isometric: runtime 8.471s → 7.837s (⬇️ 7.5% — minor improvement)
+- the-purple-night: runtime 19.202s → 15.839s (⬇️ 17.5% — improvement)
+- Line counts increased slightly across all ROMs (codegen growth)
 
 ---
 
@@ -151,7 +164,7 @@ Re-run the baseline when:
 
 ## Historical Notes
 
-- **2026-11-20:** Initial baseline established. T0 runs in ~20s. L3 suite: 91 PASS / 0 FAIL / 0 INCONCLUSIVE.
+- **2026-12-02:** Baseline refreshed. T0 runs in ~20s. L3 suite: 91 PASS / 0 FAIL / 0 INCONCLUSIVE. Runtime path significantly optimized (stripes/mode2 runtime dropped from ~50s to ~2-12s).
 
 ---
 

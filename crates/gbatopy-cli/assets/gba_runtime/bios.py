@@ -419,10 +419,9 @@ class BIOS:
         src_bits_remaining = 0
         src_pos = 0
 
-        # Destination bit buffer (for packing output bits)
+        # Destination bit buffer (for packing output bits) - LSB-first per mGBA bios.c:966
         dst_buffer = 0
-        dst_bits_accumulated = 0
-        dst_pos = 0
+        bits_eaten = 0  # bits accumulated in dst_buffer (mGBA's bitsEaten)
 
         while source_len > 0 or src_bits_remaining >= source_width:
             if src_bits_remaining < source_width:
@@ -440,22 +439,21 @@ class BIOS:
             if value != 0 or bias_add_zero:
                 value += bias_base
 
-            dst_buffer = (dst_buffer << dest_width) | value
-            dst_bits_accumulated += dest_width
+            # mGBA-style LSB-first accumulation (bios.c:966: out |= scaled << bitsEaten)
+            dst_buffer |= value << bits_eaten
+            bits_eaten += dest_width
 
-            while dst_bits_accumulated >= 8:
-                dst_bits_accumulated -= 8
-                byte = (dst_buffer >> dst_bits_accumulated) & 0xFF
-                self.memory.write_u8(dst_addr + dst_pos, byte)
-                dst_pos += 1
-            dst_buffer &= (1 << dst_bits_accumulated) - 1 if dst_bits_accumulated > 0 else 0
+            # Store 32-bit aligned word when full (mGBA bios.c:968-973)
+            while bits_eaten >= 32:
+                self.memory.write_u32(dst_addr, dst_buffer & 0xFFFFFFFF)
+                dst_addr += 4
+                bits_eaten -= 32
+                dst_buffer >>= 32
 
-        if dst_bits_accumulated > 0:
-            byte = (dst_buffer << (8 - dst_bits_accumulated)) & 0xFF
-            self.memory.write_u8(dst_addr + dst_pos, byte)
-            dst_pos += 1
+        # mGBA discards sub-32-bit tails (no partial write at bios.c:975)
+        # Do NOT write remaining bits - match mGBA behavior exactly
 
-        return dst_pos
+        return src_pos
 
     def swi_diff_unfilter(self, src_addr: int, dst_addr: int, is_16bit: bool = False) -> int:
         """Diff8bitUnFilter / Diff16bitUnFilter BIOS function (SWI 0x16/0x17/0x18).

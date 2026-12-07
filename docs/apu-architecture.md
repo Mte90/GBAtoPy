@@ -163,6 +163,10 @@ python3 scripts/check_swi_dispatch.py
 - **No cycle-accurate timing.** PSG channels use sample-based stepping, not the 4.194304 MHz hardware clock. Long envelopes and sweeps may drift slightly.
 - **Sound registers are write-only.** `read_register()` always returns 0. Channel status bits in SOUNDCNT_X are not tracked.
 - **SOUNDCNT_H pan/ratio bits partially ignored.** FIFO pan and PSG/FIFO ratio fields are not fully implemented — FIFO channels get max volume on both L/R.
-- **Duplicate `_audio_worker` method.** `apu.py` contains two identical `_audio_worker` definitions (lines 354-368 and 545-559). The second definition shadows the first. This is dead code that should be removed.
+- **Single `_audio_worker` method.** `apu.py` contains one `_audio_worker` definition at line 592. The previous duplicate-claim was stale.
 - **Numba JIT is optional.** The `njit` decorator falls back to pure Python if numba is not installed. No performance impact on correctness.
 - **No BIOS wave RAM initialization.** The BIOS normally loads a default wave pattern; the transpiler starts with zeroed wave RAM.
+
+## Audio End-to-End (F665 Five-Gate History)
+
+Audio became audible through five sequential gates (F665): (1) the wire — APU thread creation and pygame.mixer initialization; (2) the step-fire — per-sample stepping of PSG envelopes and sweeps; (3) the re-arm — FIFO DMA refill on underrun; (4) the pan-decode — SOUNDCNT_H pan bits interpreted correctly; (5) the value path — register writes reaching the mixer. The helloAudio ROM now produces audible output (94.68% first-hand verification). F669 applied a mask fix to complete the path. The F638-era "4-PASS" was a comparator artifact (silent WAV passes any quiet golden); the F662 gate gave the comparator teeth by catching transpiled-content silence.

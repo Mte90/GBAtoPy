@@ -39,11 +39,20 @@
                 _hold_state = None  # Clear hold (ROM return) — re-hold logic in epilogue below
                 if _delivered & (1 << 0):
                     _in_hold_sequence = False  # VBlank delivered, end VBlankIntrWait sequence
-                # THE GATE-WAKE BOOKKEEPING (fk fix): at the gate wake, perform delivery-section
+                # THE GATE-WAKE BOOKKEEPING (F654 fix): at the gate wake, perform delivery-section
                 # bookkeeping BEFORE the chain executes. This is the coupled pair with the resume
                 # path — without this, the IRQ-mode bank leaks into user-mode every frame
                 # (the 99.3% blank class at fantasy-knight).
-                _irq_return_pc = registers[15]  # Frozen stub PC = resume anchor
+                # ANCHOR GUARD (F654): only set the resume anchor when the current PC matches
+                # the SWI-5 stub's wait address. Without this guard, a wake-any on HBlank can
+                # corrupt the anchor onto a DATA address (e.g., 0x08000420), causing cpsr.i
+                # restore to fail and blocking all later IRQs at the CPSR.I gate.
+                # When the wake arrives at a non-stub PC, use _swi_caller_pc as the anchor
+                # (the correct resume point after the handler completes).
+                if _swi_caller_pc is not None:
+                    _irq_return_pc = _swi_caller_pc  # Use the SWI-5 return PC as the anchor
+                else:
+                    _irq_return_pc = registers[15]  # Fallback: use current PC
                 _cpsr_int = _cpsr_to_int(cpsr)
                 cpsr['spsr_irq'] = _cpsr_int
                 _irq_saved_r0 = registers[0]
@@ -87,10 +96,18 @@
                 registers[14] = _swi_lr
                 _swi_lr = None
             if _swi_caller_pc is not None:
+                # F654: When the anchor guard prevented corruption, use _swi_caller_pc
+                # as the resume point. This is the correct behavior for wake-any that
+                # arrives at a non-stub PC (e.g., mid-wait HBlank delivery).
                 registers[15] = _swi_caller_pc
                 _swi_caller_pc = None
-                # Re-hold decision moves to game_loop resume point (event boundary)
-                # _pending_irq_bits is available to the resume point for the decision
+                # F652: Re-hold decision moves to AFTER handler completes (resume path).
+                # If a non-VBlank IRQ woke us up, re-hold until VBlank arrives.
+                if _pending_irq_bits is not None and not (_pending_irq_bits & (1 << 0)):
+                    # Non-VBlank IRQ delivered (e.g., HBlank). Re-hold.
+                    _hold_state = 'waiting'
+                    _in_hold_sequence = True  # Still in VBlankIntrWait sequence
+                # else: VBlank delivered, end VBlankIntrWait sequence (already set at line 41)
             elif _bx_lr_return:
                 registers[15] = _resume_pc
             return
@@ -107,6 +124,13 @@
         if not ((0x02000000 <= _handler < 0x04000000) or (0x08000000 <= _handler < 0x0A000000)):
             return
         __IRQ_ENTRY_DELAY__
+        # F659b: take-path timer charge — the raise-to-entry stretch is a ZERO-CYCLE
+        # stretch (no timers_instance.step() between raise and handler's 1st instr).
+        # The missing 28 cycles = mGBA's entry pipeline (BIOS-push class + mode switch).
+        # Charge the TIMER's counter (not _cycles_this_scanline) BEFORE the handler
+        # executes. Probe: /tmp/gbatopy/f659b/ (tm0_read at t0=64, 58 cycles after
+        # handler's first instr at PC 0x0300001C; calibrated delta 28: 64+28=92).
+        timers_instance.step(28)
         _irq_return_pc = registers[15]
         _pending_irq_bits = _pending
         _cpsr_int = _cpsr_to_int(cpsr)

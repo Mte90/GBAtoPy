@@ -7,6 +7,7 @@
 use crate::arm::ArmDecoder;
 use crate::thumb::ThumbDecoder;
 use crate::{AddressingMode, ArmMode, Operand};
+use std::cmp::min;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Helper: check if instruction reads PC (r15) as a source operand.
@@ -2629,6 +2630,11 @@ impl CfgBuilder {
             }
         }
 
+        // Fourth detector: BL/BLX to memcpy-like callee
+        // Pattern: bl/blx to a ROM-local function that implements a word-copy loop
+        // The call site binds the alias via r0=dst, r1=src, r2=count (pool-lookback)
+        self.detect_bl_to_memcpy(rom, arm_decoder, thumb_decoder);
+
         let entry_count = self.iwram_alias_table.len();
         if debug_cfg {
             eprintln!(
@@ -2639,6 +2645,437 @@ impl CfgBuilder {
                 eprintln!("  CFG: ⚠️  NO ALIAS ENTRIES FOUND - copy sequence detector may not match ROM patterns");
             }
         }
+    }
+
+    /// Fourth detector: BL/BLX to memcpy-like callee.
+    ///
+    /// Pattern: A direct bl/blx to a ROM-local callee whose body is a load-word/store-word/counter loop.
+    /// The call site binds the alias: dst=r0 (IWRAM), src=r1 (ROM), count=r2 via pool-lookback.
+    ///
+    /// Archetype: irq_delay at 0x080005F0 calls 0x0800AC0 (memcpy-like) with:
+    ///   r0=0x03000400 (IWRAM dest), r1=0x08000270 (ROM src), r2=0x44 (68 bytes)
+    fn detect_bl_to_memcpy(
+        &mut self,
+        rom: &[u8],
+        arm_decoder: &ArmDecoder,
+        thumb_decoder: &ThumbDecoder,
+    ) {
+        let debug_cfg = std::env::var("GBATOPY_DEBUG_CFG").unwrap_or_default() == "1";
+
+        if debug_cfg {
+            eprintln!("  CFG: scanning for BL/BLX to memcpy-like callees...");
+        }
+
+        // Scan for Thumb BL/BLX instructions (0xF000-F3FF for BL, 0x4780 for BLX Rm)
+        for i in (0..rom.len().saturating_sub(4)).step_by(2) {
+            let offset = 0x08000000u32 + i as u32;
+
+            // Thumb BL: 0xF000xxxx / 0xF001xxxx (two-instruction sequence)
+            if i + 3 < rom.len() {
+                let hw1 = u16::from_le_bytes([rom[i], rom[i + 1]]);
+                let hw2 = u16::from_le_bytes([rom[i + 2], rom[i + 3]]);
+
+                // Check for BL (0xF000-Sxxxx or 0xF001-Sxxxx where S is sign bit)
+                if (hw1 & 0xF800) == 0xF000 {
+                    // Decode BL target
+                    let s = (hw1 >> 11) & 1;
+                    let j1 = (hw2 >> 13) & 1;
+                    let j2 = (hw2 >> 11) & 1;
+                    let imm10 = (hw1 & 0x3FF) as u32;
+                    let imm11 = (hw2 & 0x7FF) as u32;
+
+                    // Calculate target address
+                    let imm32 = ((s as u32) << 24)
+                        | ((j1 as u32) << 23)
+                        | ((j2 as u32) << 22)
+                        | (imm10 << 12)
+                        | (imm11 << 1);
+                    let target = ((offset + 4) as i32 + (imm32 as i32)) as u32;
+
+                    // Check if target is in ROM range
+                    if (0x08000000..0x0A000000).contains(&target) {
+                        // Check if callee is memcpy-like (has a load/store loop pattern)
+                        if self.is_memcpy_like(rom, target, arm_decoder, thumb_decoder) {
+                            if debug_cfg {
+                                eprintln!(
+                                    "    Found BL to memcpy-like at 0x{:08X} -> 0x{:08X}",
+                                    offset, target
+                                );
+                            }
+
+                            // Look back up to 8 instructions for LDR rN, =literal
+                            let lookback_start = i.saturating_sub(32);
+                            let mut r0_val: Option<u32> = None;
+                            let mut r1_val: Option<u32> = None;
+                            let mut r2_val: Option<u32> = None;
+
+                            for j in (lookback_start..i).step_by(2) {
+                                let hw_back = u16::from_le_bytes([rom[j], rom[j + 1]]);
+
+                                // LDR rN, =literal (0x48xx-0x4Fxx)
+                                if (hw_back & 0xF800) == 0x4800 {
+                                    let rd = (hw_back >> 8) & 0x7;
+                                    let imm8 = ((hw_back & 0xFF) * 4) as u32;
+                                    let pc = ((0x08000000u32 + j as u32) + 4) & !3;
+                                    let literal_addr = pc + imm8;
+
+                                    if (literal_addr - 0x08000000) as usize + 4 <= rom.len() {
+                                        let loaded_val = u32::from_le_bytes([
+                                            rom[(literal_addr - 0x08000000) as usize],
+                                            rom[(literal_addr - 0x08000000) as usize + 1],
+                                            rom[(literal_addr - 0x08000000) as usize + 2],
+                                            rom[(literal_addr - 0x08000000) as usize + 3],
+                                        ]);
+
+                                        match rd {
+                                            0 => r0_val = Some(loaded_val),
+                                            1 => r1_val = Some(loaded_val),
+                                            2 => r2_val = Some(loaded_val),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                // MOV rN, #imm (0x20xx-0x27xx)
+                                else if (hw_back & 0xF800) == 0x2000 {
+                                    let rd = (hw_back >> 8) & 0x7;
+                                    let imm8 = hw_back & 0xFF;
+                                    match rd {
+                                        0 => r0_val = Some(imm8 as u32),
+                                        1 => r1_val = Some(imm8 as u32),
+                                        2 => r2_val = Some(imm8 as u32),
+                                        _ => {}
+                                    }
+                                }
+                            }
+
+                            // Record alias if we have valid r0/r1/r2
+                            // memcpy r2 is a BYTE count; record_iwram_alias's 0x0C path
+                            // multiplies words by 4, so convert bytes->words and reject
+                            // non-word-multiple counts conservatively (a wrong count
+                            // plants ROM data as IWRAM code - the F420-GapE class).
+                            let r2_words = match r2_val {
+                                Some(n) if n > 0 && n % 4 == 0 => Some(n / 4),
+                                _ => None,
+                            };
+                            if r0_val.is_some() && r1_val.is_some() && r2_words.is_some() {
+                                self.record_iwram_alias(
+                                    0x0C, // CpuFastSet word semantics after byte->word conversion
+                                    offset,
+                                    r0_val,
+                                    r1_val,
+                                    r2_words,
+                                    debug_cfg,
+                                    rom.len(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scan for ARM BL/BLX instructions
+        for i in (0..rom.len().saturating_sub(4)).step_by(4) {
+            let offset = 0x08000000u32 + i as u32;
+            let w = u32::from_le_bytes([rom[i], rom[i + 1], rom[i + 2], rom[i + 3]]);
+
+            // ARM BL: 0xEBxxxxxx (bits 27-24 = 1011)
+            if (w & 0x0F000000) == 0x0B000000 {
+                // Decode BL target
+                let imm24 = (w & 0xFFFFFF) as i32;
+                let target = if imm24 & 0x00800000 != 0 {
+                    ((offset + 8) as i32) - (((!imm24 & 0xFFFFFF) + 1) << 2)
+                } else {
+                    (offset + 8) as i32 + (imm24 << 2)
+                } as u32;
+
+                if debug_cfg {
+                    eprintln!(
+                        "    Checking ARM BL at 0x{:08X} -> target 0x{:08X}",
+                        offset, target
+                    );
+                }
+
+                // Check if target is in ROM range
+                if (0x08000000..0x0A000000).contains(&target) {
+                    // Check if callee is memcpy-like
+                    let is_memcpy = self.is_memcpy_like(rom, target, arm_decoder, thumb_decoder);
+                    if debug_cfg {
+                        eprintln!("      is_memcpy_like returned: {}", is_memcpy);
+                    }
+                    if is_memcpy {
+                        if debug_cfg {
+                            eprintln!(
+                                "    Found ARM BL to memcpy-like at 0x{:08X} -> 0x{:08X}",
+                                offset, target
+                            );
+                        }
+
+                        // Look back up to 8 instructions for LDR rN, [pc, #imm]
+                        let lookback_start = (i.saturating_sub(32)) & !3;
+                        let mut r0_val: Option<u32> = None;
+                        let mut r1_val: Option<u32> = None;
+                        let mut r2_val: Option<u32> = None;
+
+                        if debug_cfg {
+                            eprintln!(
+                                "    Looking back from 0x{:08X} (i={}) to 0x{:08X}",
+                                offset,
+                                i,
+                                0x08000000u32 + lookback_start as u32
+                            );
+                        }
+
+                        let mut j = lookback_start;
+                        while j + 4 <= i {
+                            let w_back =
+                                u32::from_le_bytes([rom[j], rom[j + 1], rom[j + 2], rom[j + 3]]);
+                            if debug_cfg && (w_back & 0xFFFF0000) == 0xE59F0000 {
+                                eprintln!(
+                                    "    Found LDR-like at 0x{:08X}: 0x{:08X}",
+                                    0x08000000u32 + j as u32,
+                                    w_back
+                                );
+                            }
+                            // ARM LDR rN, [pc, #imm12] - 0xE59F
+                            if (w_back & 0xFFFF0000) == 0xE59F0000 {
+                                let rd = (w_back >> 12) & 0xF;
+                                let imm12 = w_back & 0xFFF;
+                                let literal_addr = ((0x08000000u32 + j as u32 + 8) & !3) + imm12;
+                                if debug_cfg {
+                                    eprintln!(
+                                        "      LDR r{} at 0x{:08X}: literal_addr=0x{:08X}",
+                                        rd,
+                                        0x08000000u32 + j as u32,
+                                        literal_addr
+                                    );
+                                }
+                                if literal_addr >= 0x08000000
+                                    && (literal_addr - 0x08000000) as usize + 4 <= rom.len()
+                                {
+                                    let loaded = u32::from_le_bytes([
+                                        rom[(literal_addr - 0x08000000) as usize],
+                                        rom[(literal_addr - 0x08000000) as usize + 1],
+                                        rom[(literal_addr - 0x08000000) as usize + 2],
+                                        rom[(literal_addr - 0x08000000) as usize + 3],
+                                    ]);
+                                    if debug_cfg {
+                                        eprintln!("        Loaded 0x{:08X}", loaded);
+                                    }
+                                    match rd {
+                                        0 => r0_val = Some(loaded),
+                                        1 => r1_val = Some(loaded),
+                                        2 => r2_val = Some(loaded),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            // ARM MOV rN, #imm8 - 0xE3A0
+                            else if (w_back & 0xFFF00000) == 0xE3A00000 {
+                                let rd = (w_back >> 12) & 0xF;
+                                let imm8 = w_back & 0xFF;
+                                if debug_cfg {
+                                    eprintln!(
+                                        "      MOV r{} at 0x{:08X}: #{} (0x{:02X})",
+                                        rd,
+                                        0x08000000u32 + j as u32,
+                                        imm8,
+                                        imm8
+                                    );
+                                }
+                                match rd {
+                                    0 => r0_val = Some(imm8),
+                                    1 => r1_val = Some(imm8),
+                                    2 => r2_val = Some(imm8),
+                                    _ => {}
+                                }
+                            }
+                            j += 4;
+                        }
+
+                        // Record alias if we have valid r0/r1/r2
+                        // Note: memcpy-like functions use r0=dst, r1=src (opposite of SWI copy)
+                        // memcpy r2 is a BYTE count; the 0x0C path multiplies words by 4,
+                        // so convert bytes->words and reject non-word-multiples conservatively.
+                        let r2_words_sw = match r2_val {
+                            Some(n) if n > 0 && n % 4 == 0 => Some(n / 4),
+                            _ => None,
+                        };
+                        if r0_val.is_some() && r1_val.is_some() && r2_words_sw.is_some() {
+                            if debug_cfg {
+                                eprintln!(
+                                    "    Calling record_iwram_alias (swapped: r0=dst, r1=src)"
+                                );
+                            }
+                            // Swap r0 and r1 for memcpy-like convention
+                            self.record_iwram_alias(
+                                0x0C,
+                                offset,
+                                r1_val, // Pass r1 as src
+                                r0_val, // Pass r0 as dst
+                                r2_words_sw,
+                                debug_cfg,
+                                rom.len(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Checks if a function at the given address is memcpy-like (word-copy loop).
+    ///
+    /// A memcpy-like function has:
+    /// - A loop with LDR/STR instructions for word copy
+    /// - A counter decrement and branch-back pattern
+    /// - Typically 10-50 instructions in size
+    fn is_memcpy_like(
+        &self,
+        rom: &[u8],
+        addr: u32,
+        _arm_decoder: &ArmDecoder,
+        _thumb_decoder: &ThumbDecoder,
+    ) -> bool {
+        let debug_cfg = std::env::var("GBATOPY_DEBUG_CFG").unwrap_or_default() == "1";
+        let file_offset = (addr - 0x08000000) as usize;
+        if file_offset + 100 > rom.len() {
+            return false;
+        }
+
+        // Check if this is an ARM stub: LDR r12, [pc, #imm] / BX r12
+        // If so, follow the literal to get the actual target
+        let actual_addr = {
+            let w1 = u32::from_le_bytes([
+                rom[file_offset],
+                rom[file_offset + 1],
+                rom[file_offset + 2],
+                rom[file_offset + 3],
+            ]);
+            let w2 = u32::from_le_bytes([
+                rom[file_offset + 4],
+                rom[file_offset + 5],
+                rom[file_offset + 6],
+                rom[file_offset + 7],
+            ]);
+
+            // LDR r12, [pc, #imm12] - pattern: 0xE59FCxxx (Rd=r12 in bits 15-12)
+            let is_ldr_r12 = (w1 & 0xFFFFF000) == 0xE59FC000;
+            // BX r12
+            let is_bx_r12 = (w2 & 0xFFFFFFF0) == 0xE12FFF10 && (w2 & 0xF) == 12;
+
+            if debug_cfg && (is_ldr_r12 || is_bx_r12) {
+                eprintln!(
+                    "      Stub check at 0x{:08X}: LDR_r12={} BX_r12={}",
+                    addr, is_ldr_r12, is_bx_r12
+                );
+            }
+
+            if is_ldr_r12 && is_bx_r12 {
+                // Extract the literal address
+                let imm12 = w1 & 0xFFF;
+                let literal_addr = ((addr + 8) & !3) + imm12;
+
+                if debug_cfg {
+                    eprintln!(
+                        "      Stub detected! Literal at 0x{:08X}, target=0x{:08X}",
+                        literal_addr, literal_addr
+                    );
+                }
+
+                // Read the target from the literal pool
+                let literal_file_offset = (literal_addr - 0x08000000) as usize;
+                if literal_file_offset + 4 <= rom.len() {
+                    let target = u32::from_le_bytes([
+                        rom[literal_file_offset],
+                        rom[literal_file_offset + 1],
+                        rom[literal_file_offset + 2],
+                        rom[literal_file_offset + 3],
+                    ]);
+                    if debug_cfg {
+                        eprintln!("      Following stub to actual target 0x{:08X}", target);
+                    }
+                    target
+                } else {
+                    addr // Fallback to original address
+                }
+            } else {
+                addr // Not a stub, use original address
+            }
+        };
+
+        let actual_file_offset = (actual_addr - 0x08000000) as usize;
+        if actual_file_offset + 100 > rom.len() {
+            return false;
+        }
+
+        // Look for memcpy-like patterns in the first ~100 instructions
+        // Pattern: LDM/STM block transfers or 32-bit Thumb2 LDR/STR with counter
+        let mut ldm_stm_count = 0;
+        let mut ldr_str_32bit_count = 0;
+        let mut branch_back_count = 0;
+        let mut has_counter = false;
+
+        let mut i = 0;
+        while i < min(100, (rom.len() - actual_file_offset) / 2) {
+            let hw = u16::from_le_bytes([
+                rom[actual_file_offset + i * 2],
+                rom[actual_file_offset + i * 2 + 1],
+            ]);
+            let pc = actual_addr + (i as u32) * 2;
+
+            // Check for 32-bit Thumb2 instruction (prefix 11101/11110/11111 = 0xE800..0xFFFF)
+            let is_32bit = hw >= 0xE800;
+
+            if is_32bit && i + 1 < min(100, (rom.len() - actual_file_offset) / 2) {
+                // Skip the second halfword and check for LDR/STR patterns
+                let hw2 = u16::from_le_bytes([
+                    rom[actual_file_offset + (i + 1) * 2],
+                    rom[actual_file_offset + (i + 1) * 2 + 1],
+                ]);
+
+                // Thumb2 LDR/STR (T3/T4 format): first halfword 0xF8xx (0xF85x-LDR, 0xF84x-STR)
+                if (hw & 0xFF00) == 0xF800 {
+                    ldr_str_32bit_count += 1;
+                }
+                i += 2;
+                continue;
+            }
+
+            // LDMIA/STMIA (multiple load/store)
+            if (hw & 0xFE00) == 0xC800
+                || (hw & 0xFE00) == 0xC400
+                || (hw & 0xFE00) == 0xC000
+                || (hw & 0xFE00) == 0xC200
+            {
+                ldm_stm_count += 1;
+            }
+            // BNE/BCC back (branch back in loop)
+            else if (hw & 0xFF00) == 0xD100 || (hw & 0xFF00) == 0xD300 {
+                let imm8 = (hw & 0xFF) as i8;
+                let target = pc.wrapping_add(4).wrapping_add((imm8 as i32 * 2) as u32);
+                // Check if it branches back (target < pc)
+                if target < pc && target >= actual_addr {
+                    branch_back_count += 1;
+                }
+            }
+            // SUBS reg / ADD reg / CMP (counter operations)
+            else if (hw & 0xFE00) == 0x1800 || (hw & 0xFE00) == 0x1C00 || (hw & 0xFF00) == 0x2800
+            {
+                has_counter = true;
+            }
+
+            i += 1;
+        }
+
+        // Memcpy-like: has LDM/STM (block copy) OR 32-bit LDR/STR with counter
+        // Note: Some ROMs use unrolled copies without loops
+        let result = ldm_stm_count >= 1 || (ldr_str_32bit_count >= 2 && has_counter);
+        if debug_cfg && actual_addr != addr {
+            eprintln!("      memcpy-like check at 0x{:08X}: ldm_stm={} ldr_str_32={} branch_back={} -> {}", 
+                      actual_addr, ldm_stm_count, ldr_str_32bit_count, branch_back_count, result);
+        }
+        result
     }
 
     fn extract_branch_targets(

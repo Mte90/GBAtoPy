@@ -16,6 +16,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from serial import Serial
+from memory import Memory, MemoryMap
 
 
 class MockMemory:
@@ -448,6 +449,54 @@ class TestEdgeCases(unittest.TestCase):
         # Multi-player data masked to 16 bits
         serial.write_register(0x04000120, 0x12345678)
         self.assertEqual(serial.multi_player_data[0], 0x5678)
+
+
+class TestSioroutingInMemory(unittest.TestCase):
+    """Test SIO register routing through Memory class dispatch."""
+
+    def test_siocnt_write_and_readback_via_memory_dispatch(self):
+        """Write SIOCNT with start-transfer bit, read back via Memory dispatch."""
+        from memory import MemoryMap
+        
+        # Create Memory instance with Serial attached
+        mem = Memory()
+        serial = Serial(mem)
+        mem.attach_serial(serial)
+        
+        # Write SIOCNT at 0x04000128 with start bit (bit 7) and mode 0
+        siocnt_value = 0x0080  # bit 7 = 1 (start transfer), mode 0
+        mem.write_u16(0x04000128, siocnt_value)
+        
+        # Read back via dispatch - should see mode=0, start bit set, busy flag set
+        read_val = mem.read_u16(0x04000128)
+        # After write, transfer should be pending; mode should be 0 (bits 12-13)
+        self.assertEqual(read_val & 0x3000, 0x0000, "SIO mode should be 0")
+        self.assertEqual(read_val & 0x0080, 0x0080, "Start/enable bit should be set in SIOCNT")
+        self.assertEqual(read_val & 0x0008, 0x0008, "Busy flag should be set immediately after write")
+        
+        # Step to complete transfer
+        serial.step()
+        
+        # Read again - busy flag should now be cleared (transfer complete)
+        read_val_after = mem.read_u16(0x04000128)
+        self.assertEqual(read_val_after & 0x0008, 0x0000, "Busy flag should be cleared after step")
+
+    def test_siodata8_write_read_roundtrip(self):
+        """Write SIODATA8, read back via Memory dispatch - verify roundtrip."""
+        mem = Memory()
+        serial = Serial(mem)
+        mem.attach_serial(serial)
+        
+        # Write data to SIODATA8 at 0x0400012A
+        test_data = 0xABCD
+        mem.write_u16(0x0400012A, test_data)
+        
+        # In UART mode (mode 0), write triggers immediate transfer
+        serial.step()
+        
+        # Read back - in UART mode, read returns receive_data which equals send_data after transfer
+        read_val = mem.read_u16(0x0400012A)
+        self.assertEqual(read_val, test_data, "UART mode loopback should return sent data after step")
         
         # Send data masked to 16 bits
         serial.write_register(0x0400012A, 0xDEADBEEF)

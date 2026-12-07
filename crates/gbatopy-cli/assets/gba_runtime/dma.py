@@ -245,6 +245,11 @@ class DMA:
         ch.read_from_memory()
         if not ch.enabled:
             return
+        # F655: immediate-DMA stall — mGBA schedules immediate DMA at
+        # mTimingCurrentTime() + 3 (mgba/src/gba/dma.c:139). Charge the
+        # 3-cycle start-up delay as CPU stall before the transfer.
+        if ch.is_immediate():
+            ch.accumulate_stall(3)
         self._do_transfer(ch)
 
     def _step_for(self, ctrl: int, width: int) -> int:
@@ -297,7 +302,22 @@ class DMA:
         # Mid-line count changes are reconciled at the transfer site (see hblank_fire).
 
         units = count if max_units is None else min(count, max_units)
+        # F655 increment-2a: calibrated per-unit transfer term.
+        # mGBA schedules immediate DMA at mTimingCurrentTime() + 3 (dma.c:139).
+        # The probe's measured target is 39 cycles/burst TOTAL for 4-unit ROM bursts:
+        #   3 (start-up) + 4 × 9 (per-unit) = 39 EXACT
+        # For RAM sources, the probe's 27-total gap gives:
+        #   3 (start-up) + 4 × 6 (per-unit) = 27 EXACT
+        _STALL_PER_UNIT_ROM = 9
+        _STALL_PER_UNIT_RAM = 6
         for _ in range(units):
+            # Charge per-unit stall based on source region
+            if src >= 0x08000000 or src < 0x02000000:
+                # ROM or BIOS: 9 cycles per unit
+                ch.accumulate_stall(_STALL_PER_UNIT_ROM)
+            else:
+                # EWRAM/IWRAM/IO: 6 cycles per unit
+                ch.accumulate_stall(_STALL_PER_UNIT_RAM)
             if transfer_size == 4:
                 # F510 part 2: latch the REAL bus for ROM/BIOS sources too. The
                 # old `src >= 0x02000000` guard skipped the read for the whole
@@ -373,7 +393,11 @@ class DMA:
         ch.write_to_memory()
 
         ch.busy = False
-        ch.pending = False
+        # F665: Special mode (FIFO audio) channels stay armed until ROM disables them.
+        # Clear pending only for non-special channels; special channels re-arm
+        # automatically via fifo_a_empty_fire/fifo_b_empty_fire on each empty event.
+        if not ch.is_special():
+            ch.pending = False
 
         if ch.irq_enabled and self._interrupts:
             self._interrupts.dma_irq(ch.channel_id)
@@ -490,19 +514,35 @@ class DMA:
 
     def fifo_a_empty_fire(self):
         """GBATEK §12.4: DMA1 special mode — FIFO A empty trigger."""
+        # Fast path: this fires per audio sample; a disabled channel must
+        # not pay the read_from_memory chain (the capture-loop cost class).
         ch = self.channels[1]
+        if not ch.enabled:
+            return
         ch.read_from_memory()
         if ch.enabled and not ch.busy and ch.is_special() and ch.pending:
             self._do_transfer(ch)
-            ch.pending = False
+            # mGBA audio.c: a FIFO-special channel stays armed until the ROM
+            # clears the enable bit (dmaSource persists) — repeat-mode audio
+            # DMA re-arms per fire; clearing pending here kills the stream.
+            if not ch.is_special():
+                ch.pending = False
 
     def fifo_b_empty_fire(self):
         """GBATEK §12.4: DMA2 special mode — FIFO B empty trigger."""
+        # Fast path: this fires per audio sample; a disabled channel must
+        # not pay the read_from_memory chain (the capture-loop cost class).
         ch = self.channels[2]
+        if not ch.enabled:
+            return
         ch.read_from_memory()
         if ch.enabled and not ch.busy and ch.is_special() and ch.pending:
             self._do_transfer(ch)
-            ch.pending = False
+            # mGBA audio.c: a FIFO-special channel stays armed until the ROM
+            # clears the enable bit (dmaSource persists) — repeat-mode audio
+            # DMA re-arms per fire; clearing pending here kills the stream.
+            if not ch.is_special():
+                ch.pending = False
 
     def fifo_a_step(self):
         if not self._apu:

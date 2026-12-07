@@ -779,10 +779,17 @@ fn generate_neg(ops: &[Operand], sets_flags: bool) -> Option<String> {
 }
 
 fn generate_mul(ops: &[Operand], sets_flags: bool) -> Option<String> {
-    if ops.len() >= 2 {
-        if let Operand::Register(rd) = ops[0] {
-            let rm = format!("registers[{}]", rd);
-            let rs = match &ops[1] {
+    // Two legal operand forms share this generator:
+    // - ARM MUL: [Rd, Rm, Rs] — Rm is a DISTINCT source (ARM forbids Rd==Rm);
+    //   the pre-fix code used Rd as the multiplicand and dropped the real Rs.
+    // - THUMB MUL: [Rd, Rs] — Rd doubles as Rm by encoding (Rd = Rd * Rs).
+    if let Operand::Register(rd) = ops[0] {
+        if ops.len() >= 3 {
+            let rm = match &ops[1] {
+                Operand::Register(r) => format!("registers[{}]", r),
+                _ => return None,
+            };
+            let rs = match &ops[2] {
                 Operand::Register(r) => format!("registers[{}]", r),
                 _ => return None,
             };
@@ -795,6 +802,21 @@ fn generate_mul(ops: &[Operand], sets_flags: bool) -> Option<String> {
             return Some(format!(
                 "registers[{}] = ({} * {}) & 0xFFFFFFFF",
                 rd, rm, rs
+            ));
+        } else if ops.len() == 2 {
+            let rs = match &ops[1] {
+                Operand::Register(r) => format!("registers[{}]", r),
+                _ => return None,
+            };
+            if sets_flags {
+                return Some(format!(
+                    "registers[{}] = (registers[{}] * {}) & 0xFFFFFFFF\n_result = registers[{}]\ncpsr['n'] = (_result >> 31) & 1\ncpsr['z'] = 1 if _result == 0 else 0",
+                    rd, rd, rs, rd
+                ));
+            }
+            return Some(format!(
+                "registers[{}] = (registers[{}] * {}) & 0xFFFFFFFF",
+                rd, rd, rs
             ));
         }
     }

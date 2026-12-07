@@ -925,9 +925,9 @@ PC = 0x08000008 → idx = 2
 
 ---
 
-## 7. Debugging Checklist
+## 9. Debugging Checklist
 
-### 7.1 Visual Issues
+### 9.1 Visual Issues
 
 1. **Check DISPCNT register** (0x04000000):
    - Mode bits (0-2) match expected mode
@@ -941,7 +941,7 @@ PC = 0x08000008 → idx = 2
    - Check `memory.palette` for color data
    - Verify palette index in tilemap
 
-### 7.2 Execution Issues
+### 9.2 Execution Issues
 
 1. **Check dispatch table**:
    - Is PC in expected range?
@@ -955,7 +955,7 @@ PC = 0x08000008 → idx = 2
    - Are branch targets starting new blocks?
    - Are branch instructions terminating blocks?
 
-### 7.3 Memory Issues
+### 9.3 Memory Issues
 
 1. **Address mapping**:
    - Is address already absolute (0x04000000+)?
@@ -967,47 +967,3 @@ PC = 0x08000008 → idx = 2
 
 ---
 
-## 8. Quick Reference
-
-### 8.1 Memory Map (Absolute Addresses)
-
-```
-0x00000000-0x00003FFF  BIOS (16KB)
-0x02000000-0x0203FFFF  EWRAM (256KB)
-0x03000000-0x03007FFF  IWRAM (32KB)
-0x04000000-0x040003FF  IO (1KB)
-0x05000000-0x050003FF  Palette (1KB)
-0x06000000-0x06017FFF  VRAM (96KB)
-0x07000000-0x070003FF  OAM (1KB)
-0x08000000-0x09FFFFFF  ROM (32MB)
-0x0E000000-0x0E00FFFF  SRAM (64KB)
-```
-
-### 8.2 Relative Address Mapping
-
-```
-0x00000-0x0FFFF  → MMIO (0x04000000)
-0x10000-0x37FFF  → VRAM (0x06000000)
-0x40000-0x403FF  → Palette (0x05000000)
-0x60000-0x603FF  → OAM (0x07000000)
-```
-
-### 8.3 Key Functions
-
-| Function | Purpose |
-|----------|---------|
-| `_map_address(addr)` | Convert relative → absolute |
-| `read_u8/16/32(addr)` | Read from memory |
-| `write_u8/16/32(addr, value)` | Write to memory |
-| `_dispatch_hal_write(addr, value)` | Route MMIO writes |
-| `func_map[idx]` | Dispatch to basic block |
-
----
-
-**Document Version**: 1.2  
-**Last Updated**: 2026-11-04  
-**Maintained By**: GBAtoPy Core Team
-
-**Changelog**:
-- v1.2 (2026-11-04): Added Section 7 documenting 9 supporting runtime modules: rom.py, rtc.py, serial.py, save_state.py, hooks.py, exceptions.py, numba.py, oracle_assets.py, assets.py. Updated version and changelog.
-- v1.1 (2026-07-30): Added Section 2 documenting PPU scanline architecture, affine parameter snapshots, fallback interpreter contract, instruction-counted main loop, and DMA single-unit semantics. Updated Section 1.4 to clarify that memory reads/writes do not advance scanlines. Renumbered subsequent sections.

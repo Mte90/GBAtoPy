@@ -407,6 +407,14 @@ def _interp_fallback(registers, cpsr, max_steps=2000, irq_return_pc=None, _irq_c
         # overcharging when the last instruction of a batch is a timer-enable store
         if 'timers_instance' in globals() and timers_instance is not None:
             timers_instance.step(_c)
+        # Halt-flag sync (must run before yield check so every batch-exit syncs)
+        if getattr(_interp_cpu, '_halted', False):
+            _interp_cpu._halted = False
+            _cpu_halted = True
+            _halt_reason = getattr(_interp_cpu, '_halt_reason', 'any')
+            _swi_lr = getattr(_interp_cpu, '_swi_lr', None)
+            _swi_caller_pc = getattr(_interp_cpu, '_swi_caller_pc', None)
+            break
         # Yield periodically to allow IRQ delivery
         if _step_count > 0 and _step_count % _YIELD_INTERVAL == 0:
             break
@@ -422,14 +430,6 @@ def _interp_fallback(registers, cpsr, max_steps=2000, irq_return_pc=None, _irq_c
             else:
                 if _new_idx not in dispatch_table_arm:
                     dispatch_table_arm[_new_idx] = None  # Add entry only if not already present
-        
-        if getattr(_interp_cpu, '_halted', False):
-            _interp_cpu._halted = False
-            _cpu_halted = True
-            _halt_reason = getattr(_interp_cpu, '_halt_reason', 'any')
-            _swi_lr = getattr(_interp_cpu, '_swi_lr', None)
-            _swi_caller_pc = getattr(_interp_cpu, '_swi_caller_pc', None)
-            break
         # Per-step IRQ delivery (F498): an IRQ armed by an interpreter-resident
         # instruction (e.g. an IE write making an already-pending VBlank deliverable)
         # must fire at the NEXT instruction, not after the batch returns — mGBA
@@ -554,6 +554,22 @@ def _run_game_loop(headless=False, frame_limit=None, screenshot_path=None, scale
             _event_idx = 0
             _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
             while _cycles_this_scanline < _cycles_per_scanline:
+                # F648 M2 Activation: mid-line event check (hblank ONLY)
+                if _next_event_cycle is not None and _next_event_cycle <= _cycles_this_scanline:
+                    # Look at the due event
+                    _due_ev_type = _events_this_line[_event_idx][1]
+                    if _due_ev_type == 'hblank':
+                        # Fire hblank IRQ mid-line at cycle 1008 (first instruction boundary past it)
+                        ppu_instance.fire_hblank_irq()
+                        # Advance _event_idx past hblank (de-dup: line-end consumer starts from _event_idx)
+                        _event_idx += 1
+                        _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
+                    else:
+                        # ALL OTHER EVENT TYPES (vcount-tick, dma-stall, line-end): 
+                        # leave them entirely to the line-end consumer exactly as today
+                        # Advance past this event so it doesn't fire again mid-line
+                        _event_idx += 1
+                        _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
                 if _cpu_halted or _hold_state == 'waiting' or getattr(_interp_cpu, '_halted', False) or ic >= mi:
                     break
                 pc = registers[15]
@@ -783,8 +799,13 @@ def _run_game_loop(headless=False, frame_limit=None, screenshot_path=None, scale
                     _event_idx += 1
                     _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
                 elif _ev_type == 'line-end':
+                    # M2 STAGE-2 STRIKE-2: the mediated sequence (zero inter-half ticks by construction)
+                    # Pre-half: capture/render (snapshots, state latching, Mode 2 render)
                     _deliver_irq()
-                    ppu_instance.step_scanline()
+                    ppu_instance.step_scanline_pre()
+                    # Drain line-end events INLINE within the SAME iteration (no while re-entry)
+                    # Post-half: fire/increment (DMA fire, vcount increment)
+                    ppu_instance.step_scanline_post()
                     _deliver_irq()
                     ppu_instance.recapture_window_snapshot()
                     if _has_timers:
@@ -793,17 +814,8 @@ def _run_game_loop(headless=False, frame_limit=None, screenshot_path=None, scale
                         serial_instance.step()
                     # F648 M2c: fire_hblank_irq moved to hblank@1008 event
                     _deliver_irq()
-                    # Shape-B hold-host resume point (event boundary):
-                    # After _deliver_irq runs, check if we need to re-hold.
-                    # mGBA HALTCNT semantics: VBlankIntrWait wakes only on VBlank (bit 0).
-                    # If a non-VBlank IRQ woke us up, re-hold until VBlank arrives.
-                    # _pending_irq_bits is set by _deliver_irq when an IRQ is delivered.
-                    if _hold_state is None and _pending_irq_bits is not None and _in_hold_sequence:
-                        # We just woke up (hold was cleared) and we're in a VBlankIntrWait sequence.
-                        # Check if VBlank was delivered.
-                        if not (_pending_irq_bits & (1 << 0)):
-                            # Non-VBlank IRQ delivered (e.g., HBlank). Re-hold.
-                            _hold_state = 'waiting'
+                    # F652: Re-hold decision moved to resume path in deliver_irq_body.py
+                    # (after handler completes, not at line-end before handler runs).
                     _event_idx += 1
                     _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
         ppu_instance.render_frame()

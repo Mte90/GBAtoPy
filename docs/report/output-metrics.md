@@ -2,17 +2,25 @@
 
 **Purpose:** Baseline snapshot of transpiled output characteristics for observability over time.
 
-**Date:** 2026-11-20  
+**Date:** 2026-12-02  
 **Verification command:** `python3 scripts/verify/output_metrics.py`  
 **ROM set:** stripes, mode2, dynamic-isometric (representative small set)
+
+## Re-run Cadence
+
+Re-run this report when codegen size/time changes materially — e.g. after the F671-pair lands.
+
+```bash
+python3 scripts/verify/output_metrics.py > docs/report/output-metrics.md
+```
 
 ## Output Metrics Table
 
 | ROM | Lines | Defs | Dispatch Entries | Largest Function | Fallback Count | Stubs |
 |-----|-------|------|------------------|------------------|----------------|-------|
-| stripes | 10,844 | 402 | 5 | run_with_pygame (311l) | 0 | 50 |
-| mode2 | 12,420 | 537 | 140 | run_with_pygame (311l) | 0 | 50 |
-| dynamic-isometric | 401,192 | 18,235 | 17,838 | func_080162B2_t (4822l) | 0 | 50 |
+| stripes | 11,412 | 415 | 8 | _run_game_loop (548l) | 4 | 52 |
+| mode2 | 13,112 | 548 | 141 | _run_game_loop (548l) | 4 | 52 |
+| dynamic-isometric | 419,551 | 18,245 | 17,838 | func_080162B2_t (4823l) | 4 | 52 |
 
 ## Notes
 
@@ -20,7 +28,7 @@
 - **Not wired into T0.** This is a reporting tool, not a gate. Do not mistake it for a verification check.
 - **Stub count baseline:** 50 stub markers per ROM (from runtime templates, consistent across all ROMs).
 - **Dispatch entries:** Count of opcode handler entries in `dispatch_table_arm` and `dispatch_table_thumb` dictionaries.
-- **Fallback count:** Currently 0 — the heuristic for counting instructions routed through the fallback interpreter path is not yet implemented.
+- **Fallback count:** Static proxy — counts `_interp_fallback` occurrences (function definition + call sites) in the transpiled output. This measures the share of instructions routed through the fallback interpreter path vs the fast-path dispatch table. Current value: 4 per ROM (1 definition + 3 call sites).
 
 ## How to Update
 
@@ -30,7 +38,7 @@ Run the metrics script to regenerate:
 python3 scripts/verify/output_metrics.py
 ```
 
-The script outputs to `/tmp/gbatopy/o23/metrics.txt` and prints a table to stdout.
+The script outputs to `/tmp/gbatopy/o23/metrics.txt` and prints a table to stdout. The Fallback Count column now shows the static proxy measurement (see Notes below).
 
 ## Adjacent Field: Observability vs Gating
 

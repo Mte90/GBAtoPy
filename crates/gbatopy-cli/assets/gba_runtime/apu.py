@@ -287,11 +287,15 @@ class FIFO:
         self._dma = dma
 
     def read(self) -> int:
-        """Read a byte from FIFO and trigger DMA if FIFO becomes empty."""
+        """Read a byte from FIFO and trigger DMA if FIFO becomes empty.
+        
+        mGBA reference: GBAAudioSampleFIFO (audio.c:292-317) refills when room>4,
+        i.e., when len(self.data) < 4 (fire below 4 samples remaining).
+        """
         if self.data:
             value = self.data.popleft()
-            # When FIFO becomes empty after read, trigger DMA
-            if len(self.data) == 0 and self._dma is not None:
+            # Refill when FIFO has < 4 samples (mGBA cadence: audio.c:292-317)
+            if len(self.data) < 4 and self._dma is not None:
                 if self is self._dma._apu.fifo_a:
                     self._dma.fifo_a_empty_fire()
                 elif self is self._dma._apu.fifo_b:
@@ -308,6 +312,15 @@ class FIFO:
         if self.timer >= self.timer_period and self.data:
             self.timer = 0
             return self.read()
+
+        # mGBA audio.c GBAAudioSampleFIFO: refill is evaluated at every sample
+        # tick while the channel is armed — the empty FIFO must pull its first
+        # fill here; a fire-at-read-only design never triggers from empty.
+        if not self.data and self._dma is not None and self._dma._apu is not None:
+            if self is self._dma._apu.fifo_a:
+                self._dma.fifo_a_empty_fire()
+            elif self is self._dma._apu.fifo_b:
+                self._dma.fifo_b_empty_fire()
 
         return 0
 
@@ -335,6 +348,7 @@ class APU:
         self.fifo_a_enabled = False
         self.fifo_b_enabled = False
         self.master_enable = False  # SOUNDCNT_X bit 7 — audio off until ROM writes 0x80 to 0x04000084
+        self.soundcnt_h = 0  # SOUNDCNT_H masked value (bits 4-7, 11, 15 cleared per mGBA io.c:366-368)
         
         # Continuous audio playback with thread-safe queue
         self._audio_channel = None
@@ -382,11 +396,20 @@ class APU:
 
         GBATEK: Most sound registers are write-only and return 0 on read.
         Exception: SOUNDCNT_X (0x04000084) bits 0-3 return channel active status.
+        
+        For SOUNDCNT_H (0x04000082), return the masked stored value.
+        For byte reads (0x04000083), return the appropriate byte.
 
         Reference: mGBA apu.cpp::read - returns 0 for write-only regs,
         channel bits for SOUNDCNT_X.
         """
-        if addr == 0x04000084:
+        if addr == 0x04000082:
+            # SOUNDCNT_H: return the masked stored value (mGBA-correct)
+            return self.soundcnt_h
+        elif addr == 0x04000083:
+            # SOUNDCNT_H high byte (for byte reads)
+            return (self.soundcnt_h >> 8) & 0xFF
+        elif addr == 0x04000084:
             # SOUNDCNT_X: bits 0-3 are channel active status (read-only)
             # bits 4-6 are reserved, bit 7 is master enable (writable)
             val = 0
@@ -468,12 +491,24 @@ class APU:
             self.ch4_enabled = bool(value & 0xC000)  # bits 14-15
         elif addr == 0x04000082:
             # SOUNDCNT_H: FIFO A/B control
+            # mGBA io.c:366-368 masks SOUNDCNT_H writes with 0x770F, clearing:
+            #   - bits 4-7: unused
+            #   - bit 11: FIFO A reset (write-only action bit)
+            #   - bit 15: FIFO B reset (write-only action bit)
+            # Stored value = value & 0x770F; read-back returns the masked value.
+            value &= 0x770F
+            self.soundcnt_h = value
+            
             # bits 0-1: ch1/2 output ratio (ignored, we mix directly)
             # bits 2-3: FIFO A/B ratio (ignored, we mix directly)
-            # bits 8,9: FIFO A pan (left, right), bits 10: FIFO A timer select, bit 11: FIFO A reset
-            # bits 12,13: FIFO B pan (left, right), bits 14: FIFO B timer select, bit 15: FIFO B reset
-            self.fifo_a_enabled = bool(value & 0x0100)  # bit 8 (also serves as enable)
-            self.fifo_b_enabled = bool(value & 0x1000)  # bit 12 (also serves as enable)
+            # bits 8,9: FIFO A pan (left, right), bits 10: FIFO A timer select
+            # bits 12,13: FIFO B pan (left, right), bits 14: FIFO B timer select
+            # mGBA audio.h:43-53: bit8=ChARight, bit9=ChALeft, bit12=ChBRight,
+            # bit13=ChBLeft — a channel panned to one side still plays through
+            # that side, so the enable term is EITHER pan bit (0x9A00 sets
+            # ChALeft only: bit8=0 must not disable FIFO A).
+            self.fifo_a_enabled = (value & 0x0300) != 0
+            self.fifo_b_enabled = (value & 0x3000) != 0
             # Also set FIFO object enabled for internal FIFO state tracking
             self.fifo_a.enabled = self.fifo_a_enabled
             self.fifo_b.enabled = self.fifo_b_enabled

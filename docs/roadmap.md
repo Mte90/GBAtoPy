@@ -11,7 +11,7 @@
 
 GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files playable with pygame. NOT an emulator — the output is human-readable Python source code that can be read, modified, and extended.
 
-**Test suite:** 828 Python tests PASS (2 skipped) · 266 Rust tests PASS · L3 Visual: 79 PASS / 12 MARGINAL / 0 FAIL / 0 INCONCLUSIVE (run_20261129_064616.json).
+**Test suite:** 850 Python tests PASS (2 skipped) · 535 Rust tests PASS · L3 Visual: 82 PASS / 9 MARGINAL / 0 FAIL / 0 INCONCLUSIVE (run_20261203_113828; the F677d BitUnPack record).
 
 ---
 
@@ -83,7 +83,7 @@ GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files 
 | Noise channel (CH4) | Implemented | Unverified against hardware spectrum |
 | FIFO A/B DMA | Implemented | helloAudio PASS (0% diff), song PASS (1.12% diff), rates PASS (3.65% diff) |
 | MIDI synthesis | REMOVED | Handlers 0x1B-0x24 removed as dead code in F181 |
-| Automated audio testing | EXISTS (opt-in, honest baseline 4 PASS / 0 FAIL / 7 SKIP) | F186 spectral harness (a03951d); F341 runner (9c1c110); F638/F640 repair (c782329) — the '50% fidelity gap' was a harness artifact (capture pipeline broken + codec rail bug), never real; speaking ROMs pass at 0.77-7.01% |
+| Automated audio testing | EXISTS (opt-in; F665 five-gate wake: wire, step-fire, re-arm, pan-decode, value path — helloAudio audible 94.68% first-hand; F669 mask fix; honest battery state: 0 PASS / 4 INCONCLUSIVE / 7 SKIP with ROM-pump class + live-workload costs; capture fast path) | F186 spectral harness (a03951d); F341 runner (9c1c110); F638 pipeline repair (c782329); F662 comparator now has teeth; F665 five-gate wake; F669 mask fix; F638-4-PASS noted as the artifact it was |
 
 **Note:** Audio spectral comparison harness exists (compare_audio.py --spectral, F186 commit a03951d; run_audio_tests.py, F341 commit 9c1c110). helloAudio/song/rates PASS based on visual output; audio spectrum validation pending.
 
@@ -185,11 +185,11 @@ SKIP: 0
 - **rates.gba**: RESOLVED — F46 fix (MUL decode + CRT0) → PASS (3.65% diff)
 
 ### Visual Verification Failures (0 ROMs)
-- Suite has 0 FAIL. fantasy-knight is MARGINAL 14.33% (5 PPU fixes in F518 brought it from 39.88%; remaining diff is F501 timing — rotation angle offset from flat timing model).
+- Suite has 0 FAIL. fantasy-knight is PASS 1.08% (F501-v3 ROM-fetch fix solved the rotation-phase class; F518's 5 PPU fixes brought it from 39.88% to 14.33% MARGINAL).
 
 ### Architecture-Limited ROMs (require major feature work)
 - **mode2.gba**: See [`test-roms.md#mode2gba`](reference/test-roms.md#mode2gba) for current status and root cause.
-- **fantasy-knight.gba**: MARGINAL 14.33% (F518 fixed 5 PPU bugs; remaining diff is F501 timing — rotation angle offset from flat timing model).
+- **fantasy-knight.gba**: PASS 1.08% (F501-v3 ROM-fetch fix; F518's 5 PPU fixes brought it from 39.88% to 14.33% MARGINAL).
 
 ### Recently Fixed (2026-09-01)
 - **blindjump_BlindJump**: PASS at 9.39% diff. Root causes: (F54) Thumb format-7 selector used bit 12 + bits 11-10 instead of bits 11-9, mis-decoding all register-offset load/store; (F12) DISPSTAT read path used stale Python attrs instead of the live MMIO buffer `io[4]/io[5]` that `step_scanline()` writes. Size tracked as F64.
@@ -255,7 +255,7 @@ python3 scripts/run_tests.py --level 3 --rom stripes
 | Rust source lines | ~15,000 (across 3 crates) |
 | Python runtime lines | ~9,800 (memory.py + ppu.py + cpu.py + arm7tdmi.py + input.py + bios.py + save_state.py + hooks.py + timers.py + dma.py + apu.py + interrupts.py) |
 | Test ROMs | 91 |
-| BIOS handlers | 13 live (F181 removed 40 dead) |
+| BIOS handlers | 21 live (measured 2026-12-02 with `grep -c 'def swi_' crates/gbatopy-cli/assets/gba_runtime/bios.py`) |
 | ARM instructions | ~160 unique opcodes |
 | Thumb instructions | ~60 unique opcodes |
 | Test pass rate | see the latest `test-reports/run_*.json` — the suite now reports PASS (<=5% pixel diff) and MARGINAL (5-30%, not certified) separately. Do not quote a snapshot count as current. |
@@ -290,7 +290,7 @@ Sample line counts from transpiled ROMs in `/tmp/` (audit 2026-09-11):
 - Generated files range from 80K-130K lines per ROM
 - File sizes range from 3-5 MB per ROM
 - Larger ROMs with more code blocks produce proportionally larger output
-- Block merging (Wave 1) provides 52-80% code size reduction
+- Block merging (Wave 1) — measure code size reduction per ROM with `target/release/gbatopy-cli pipeline --rom <rom> --output /tmp/<rom>.py` and compare function counts
 
 ### Numba JIT Usage
 

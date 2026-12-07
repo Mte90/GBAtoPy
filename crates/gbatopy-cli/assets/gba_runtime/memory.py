@@ -187,6 +187,10 @@ class Memory:
                     0x04000208, 0x04000209):
             if self._interrupts:
                 self._handle_interrupt_write(addr, value)
+        # SIO registers (0x04000120-0x0400012C)
+        if 0x04000120 <= addr <= 0x0400012C:
+            if self._serial:
+                self._serial.write_register(addr, value)
 
     def _dispatch_hal_read(self, addr: int) -> Optional[int]:
         # Window registers (0x04000048-0x0400004F) — check before generic PPU range
@@ -231,6 +235,12 @@ class Memory:
         if addr == 0x04000133:
             offset = addr - MemoryMap.IO_START
             return self.io[offset]
+        # SIO registers (0x04000120-0x0400012C)
+        if 0x04000120 <= addr <= 0x0400012C:
+            if self._serial is not None:
+                # Serial.read_register returns 16-bit value; extract the appropriate byte
+                val16 = self._serial.read_register(addr & ~1)  # Align to even address
+                return (val16 >> (8 * (addr & 1))) & 0xFF
         return None
 
     def _handle_dma_read(self, addr: int) -> int:
@@ -412,7 +422,18 @@ class Memory:
     def _handle_sound_write(self, addr: int, value: int):
         """Write sound register - route to APU."""
         if self._apu is not None and 0x04000060 <= addr <= 0x040000A5:
-            self._apu.write_register(addr, value)
+            # F669: SOUNDCNT_H (0x04000082) must be masked with 0x770F before storing
+            # to match mGBA io.c:366-368. The APU stores the masked value and returns
+            # it on read. We also update io[] to match mGBA's state dumps.
+            if addr == 0x04000082:  # SOUNDCNT_H
+                masked_value = value & 0x770F
+                self._apu.write_register(addr, masked_value)
+                # Update io[] with the masked value so state dumps match mGBA
+                offset = addr - MemoryMap.IO_START
+                self.io[offset] = masked_value & 0xFF
+                self.io[offset + 1] = (masked_value >> 8) & 0xFF
+            else:
+                self._apu.write_register(addr, value)
 
     def _get_rom_addr(self, addr: int) -> int:
         if addr < MemoryMap.ROM_START or addr > 0x0EFFFFFF:
@@ -874,10 +895,11 @@ class Memory:
             #   0xA0-0xA7: FIFO registers (APU) - stored in APU, not io[]
             #   0xB0-0xEF: DMA registers
             #   0x100-0x10F: Timer registers
+            #   0x120-0x12C: SIO registers
             #   0x130-0x133: KEYINPUT/KEYCNT
             #   0x200-0x203: IE/IF interrupt registers
             #   0x208-0x209: IME register
-            # Undefined: 0x56-0x5F, 0x8A-0x8F, 0xA8-0xAF, 0xF0-0xFF, 0x110-0x12F,
+            # Undefined: 0x56-0x5F, 0x8A-0x8F, 0xA8-0xAF, 0xF0-0xFF, 0x110-0x11F,
             #            0x134-0x1FF, 0x204-0x207, 0x20A-0x2FF, 0x302-0x7FF
             # For WAVE_RAM (0x90-0x9F) and FIFO (0xA0-0xA7): APU handles storage,
             # so we still dispatch but do NOT persist to io[] (mGBA-correct).
@@ -888,6 +910,7 @@ class Memory:
                 0xA0 <= offset <= 0xA7 or  # FIFO (APU-managed)
                 0xB0 <= offset <= 0xEF or  # DMA
                 0x100 <= offset <= 0x10F or  # Timers
+                0x120 <= offset <= 0x12C or  # SIO
                 offset in (0x130, 0x131, 0x132, 0x133) or  # KEYINPUT/KEYCNT
                 offset in (0x200, 0x201, 0x202, 0x203) or  # IE/IF
                 offset in (0x208, 0x209)  # IME

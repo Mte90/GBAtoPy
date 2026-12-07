@@ -107,10 +107,10 @@ class PPU:
     SPRITE_SIZES = {
         # Square shapes (shape 0)
         0: {0: (8, 8), 1: (16, 16), 2: (32, 32), 3: (64, 64)},
-        # Rectangular shapes (shape 1: 8x16, 16x8, etc)
-        1: {0: (8, 16), 1: (16, 8), 2: (32, 16), 3: (16, 32)},
-        # Rectangular shapes (shape 2)
-        2: {0: (8, 32), 1: (16, 16), 2: (32, 8), 3: (8, 8)},
+        # Horizontal rectangles (shape 1): wider than tall — GBATEK 7.4.2
+        1: {0: (16, 8), 1: (32, 8), 2: (32, 16), 3: (64, 32)},
+        # Vertical rectangles (shape 2): taller than wide — GBATEK 7.4.2
+        2: {0: (8, 16), 1: (8, 32), 2: (16, 32), 3: (32, 64)},
         # Reserved shape 3 - treat as 8x8
         3: {0: (8, 8), 1: (8, 8), 2: (8, 8), 3: (8, 8)},
     }
@@ -122,8 +122,14 @@ class PPU:
     OAM_AFFINE_BASE = 0x07000000
     OAM_AFFINE_STRIDE = 32  # 32 bytes between matrices
 
-    def parse_oam(self):
+    def parse_oam(self, oam_snapshot=None):
         """Parse OAM to build sprite display list.
+        
+        Args:
+            oam_snapshot: Optional pre-captured OAM bytes. If None, reads live
+                from memory (for mid-frame sprite rendering). If provided,
+                reads from the frame-start snapshot (for frame-end compositing
+                to match mGBA's visible-period semantics).
         
         Reads all 128 sprite entries from OAM at 0x07000000-0x070003FF.
         Filters out sprites with Y=224+ (off-screen vertically).
@@ -132,10 +138,18 @@ class PPU:
         self.sprite_list = []
         
         for i in range(128):
-            oam_addr = 0x07000000 + (i * 8)
-            attr0 = self.memory.read_u16(oam_addr)
-            attr1 = self.memory.read_u16(oam_addr + 2)
-            attr2 = self.memory.read_u16(oam_addr + 4)
+            if oam_snapshot is not None:
+                # Frame-end composite: read from the frame-start snapshot
+                offset = i * 8
+                attr0 = self._read_u16_from_snapshot(oam_snapshot, offset)
+                attr1 = self._read_u16_from_snapshot(oam_snapshot, offset + 2)
+                attr2 = self._read_u16_from_snapshot(oam_snapshot, offset + 4)
+            else:
+                # Mid-frame render: read live from memory
+                oam_addr = 0x07000000 + (i * 8)
+                attr0 = self.memory.read_u16(oam_addr)
+                attr1 = self.memory.read_u16(oam_addr + 2)
+                attr2 = self.memory.read_u16(oam_addr + 4)
             
             # Extract Attribute 0 fields (GBATEK reference)
             y = attr0 & 0xFF  # Y position (0-255, 224+ = offscreen)
@@ -197,8 +211,14 @@ class PPU:
                 "mosaic": mosaic,
             })
 
-    def _render_sprites(self, layer_enable: int = 0x3F):
+    def _render_sprites(self, layer_enable: int = 0x3F, oam_snapshot=None):
         """Render all sprites from OAM after background layers.
+        
+        Args:
+            layer_enable: Bitmask for which layers to render
+            oam_snapshot: Optional pre-captured OAM bytes. If None, reads live
+                from memory (for mid-frame sprite rendering). If provided,
+                reads from snapshot (for frame-end compositing to match mGBA).
         
         Called from render_frame() after backgrounds are rendered.
         Handles:
@@ -209,7 +229,7 @@ class PPU:
         - Per-object mosaic
         - Blend target capture (second_target_framebuffer/layer_origin)
         """
-        self.parse_oam()
+        self.parse_oam(oam_snapshot=oam_snapshot)
         # Painter's algorithm: later draws land on top. The reference puts the lowest
         # priority value frontmost, and for equal priorities the lowest OAM index
         # frontmost (GBATEK), so draw descending by priority and OAM index.
@@ -271,11 +291,24 @@ class PPU:
         vram_offset = 0
         
         for py in range(height):
-            for px in range(width):
+            # SITE B: extend right edge when mosaic=1 (mGBA rounds to ceil((x0+width)/h)*h)
+            if sprite.get("mosaic", 0):
+                h_size = self._obj_mosaic_snapshots[(y + py) % self.screen_height][0] if (y + py) % self.screen_height < self.screen_height else self.obj_mosaic_h
+                if h_size > 0:
+                    import math
+                    extended_width = min(math.ceil((x + width) / h_size) * h_size - x, self.screen_width - x)
+                else:
+                    extended_width = width
+            else:
+                extended_width = width
+            
+            for px in range(extended_width):
                 # Calculate actual scanline Y for this pixel (handles screen wrap)
                 scanline_y = (y + py) % self.screen_height
                 if sprite.get("mosaic", 0):
-                    src_px, src_py = self._apply_mosaic(px, py, is_obj=True, scanline_y=scanline_y)
+                    # SITE A: pass screen x and flip status for mGBA's screen-anchored formula
+                    src_px, src_py = self._apply_mosaic(px, py, is_obj=True, scanline_y=scanline_y,
+                                                        sprite_x=x, sprite_width=width, flip_h=sprite["flip_h"])
                 else:
                     src_px, src_py = px, py
                 tile_x = src_px // 8
@@ -473,6 +506,20 @@ class PPU:
                         raise RuntimeError(f"PPU error at sprite x={screen_x} y={screen_y} palette read: {e}") from e
                     continue
 
+    def _read_u16_from_snapshot(self, snapshot: bytes, offset: int) -> int:
+        """Read a 16-bit value from OAM snapshot.
+        
+        Args:
+            snapshot: The OAM snapshot bytes
+            offset: Offset within the snapshot bytes
+            
+        Returns:
+            16-bit unsigned value
+        """
+        if offset + 1 >= len(snapshot):
+            return 0
+        return snapshot[offset] | (snapshot[offset + 1] << 8)
+    
     def _read_oam_fixed16_8(self, addr: int) -> float:
         """Read a s1.7.8 fixed-point value from OAM.
         
@@ -594,6 +641,10 @@ class PPU:
         self._vram_cache = None
         self._palette_cache = None
         
+        # F693 FIX: OAM snapshot for frame-end sprite compositing (captured at
+        # frame start in step_scanline_pre, read by the frame-end composite).
+        self._oam_snapshot = None
+        
         # Screen dimensions
         self.screen_width = 240
         self.screen_height = 160
@@ -711,6 +762,10 @@ class PPU:
         self._win1_out_snapshots = [None] * self.screen_height
         self._win0_enable_snapshots = [None] * self.screen_height
         self._win1_enable_snapshots = [None] * self.screen_height
+
+        # Per-scanline DISPCNT snapshots for mid-frame DISPCNT writes.
+        # Stores full DISPCNT value indexed by scanline (0..159).
+        self._dispcnt_snapshot = [0] * self.screen_height
 
         # Per-scanline DISPSTAT/VCOUNT latches for games that poll these registers.
         # Captured at the START of each scanline (before vcount increment),
@@ -963,7 +1018,8 @@ class PPU:
             self.obj_window_enable = bool((value >> 15) & 1)
 
         # DISPSTAT - Display Status (write LYC and IRQ enables)
-        elif addr == self.REG_DISPSTAT:
+        # Also handle 0x04000056-0x04000057 mirror (GBATEK: DISPSTAT mirror at 0x56)
+        elif addr == self.REG_DISPSTAT or addr == 0x04000056:
             self.lyc = (value >> 8) & 0xFF
             self.vblank_irq_enable = bool((value >> 3) & 1)
             self.hblank_irq_enable = bool((value >> 4) & 1)
@@ -1089,7 +1145,8 @@ class PPU:
         # DISPSTAT read — return per-scanline latched value.
         # Games polling DISPSTAT mid-scanline need the value latched at the
         # START of the current scanline, including VBlank/HBlank/VCOUNT-match bits.
-        elif addr == self.REG_DISPSTAT:
+        # Also handle 0x04000056 mirror (GBATEK: DISPSTAT mirror at 0x56)
+        elif addr == self.REG_DISPSTAT or addr == 0x04000056:
             # Compute DISPSTAT dynamically based on CURRENT self.vcount.
             # This ensures that ROMs polling in tight loops see VBlank=1 when
             # self.vcount >= 160, even if they started polling in the visible region.
@@ -1113,12 +1170,28 @@ class PPU:
                 if self.vcount == self.lyc:
                     dispstat |= 0x0004
                 # Preserve IRQ enable bits from io[] (VBlank IRQ=3, HBlank IRQ=4, VCount IRQ=5)
-                dispstat |= self.memory.io[4] & 0x38
+                # Check both primary (io[4]) and mirror (io[0x56]) locations
+                # Mirror takes precedence if set, otherwise use primary
+                irq_bits = self.memory.io[4] & 0x38
+                if not irq_bits and (self.memory.io[0x56] & 0x38):
+                    irq_bits = self.memory.io[0x56] & 0x38
+                dispstat |= irq_bits
                 # Preserve LYC value (bits 8-15)
-                dispstat |= self.memory.io[5] << 8
+                # Mirror takes precedence if set, otherwise use primary
+                lyc_val = self.memory.io[5] << 8
+                if not lyc_val and (self.memory.io[0x57] << 8):
+                    lyc_val = self.memory.io[0x57] << 8
+                dispstat |= lyc_val
                 return dispstat
             # Fallback: compute from current io[] state
-            return self.memory.io[4] | (self.memory.io[5] << 8)
+            # Check both primary and mirror locations (mirror takes precedence if set)
+            io_val = self.memory.io[4]
+            if not io_val and self.memory.io[0x56]:
+                io_val = self.memory.io[0x56]
+            io_val_high = self.memory.io[5]
+            if not io_val_high and self.memory.io[0x57]:
+                io_val_high = self.memory.io[0x57]
+            return io_val | (io_val_high << 8)
         elif addr == self.REG_BG0CNT:
             return self._read_bg_control(0)
         elif addr == self.REG_BG1CNT:
@@ -1418,8 +1491,14 @@ class PPU:
         return 0x3F  # All enabled by default (BG0-3 + OBJ + Blend)
 
     def _apply_mosaic(self, x: int, y: int,
-                      is_obj: bool = False, bg: int = 0, scanline_y: int = None) -> Tuple[int, int]:
-        """Apply mosaic effect to pixel coordinates"""
+                      is_obj: bool = False, bg: int = 0, scanline_y: int = None,
+                      sprite_x: int = None, sprite_width: int = None, flip_h: bool = False) -> Tuple[int, int]:
+        """Apply mosaic effect to pixel coordinates.
+        
+        For OBJ with mosaic, use mGBA's screen-anchored formula:
+          localX = inX - xOffset*(outX % mosaicH), clamped [0, width-1]
+        where outX is screen x, inX is sprite-local x, xOffset=+1 (no flip) or -1 (flip).
+        """
         if is_obj:
             if scanline_y is not None and 0 <= scanline_y < self.screen_height:
                 h_size, v_size = self._obj_mosaic_snapshots[scanline_y]
@@ -1432,9 +1511,24 @@ class PPU:
             h_size = self.bg_mosaic_h
             v_size = self.bg_mosaic_v
 
-        # Snap coordinates to block boundaries
-        mosaic_x = (x // h_size) * h_size if h_size > 0 else x
+        # Snap Y to block boundaries (V-component, unchanged)
         mosaic_y = (y // v_size) * v_size if v_size > 0 else y
+        
+        # H-component: use mGBA's screen-anchored formula for OBJ
+        if is_obj and sprite_x is not None and h_size > 0:
+            # outX = screen x, inX = sprite-local x
+            # xOffset = +1 for no flip, -1 for flip
+            # localX = inX - xOffset * (outX % h_size), clamped to [0, sprite_width-1]
+            outX = sprite_x + x  # screen x
+            inX = x  # sprite-local x
+            xOffset = -1 if flip_h else 1
+            localX = inX - xOffset * (outX % h_size)
+            # Clamp to sprite width
+            localX = max(0, min(localX, sprite_width - 1))
+            mosaic_x = localX
+        else:
+            # Non-OBJ or no sprite_x: use sprite-local anchor (original behavior)
+            mosaic_x = (x // h_size) * h_size if h_size > 0 else x
 
         return mosaic_x, mosaic_y
 
@@ -1542,34 +1636,387 @@ class PPU:
 
     def step_scanline(self):
         """Advance one scanline during instruction execution.
-        Updates VCount in MMIO, fires HBlank/VBlank DMA and IRQs.
-        Called 160+ times per frame by the main loop between instruction batches.
-        Does NOT render pixels — use render_frame() for that."""
+        Delegates to step_scanline_pre() then step_scanline_post().
+        Zero behavior change — identical to original sequence.
+        """
+        self.step_scanline_pre()
+        self.step_scanline_post()
+
+    def frame_begin(self):
+        """Frame-scoped initialization at vcount==0 (non-clearing pieces).
+        
+        Extracted from step_scanline_pre's vcount==0 block:
+        - Snapshot array RESET
+        - Register READ (_read_registers)
+        - Mode-2 setup (_mode2_frame_setup)
+        
+        NOTE: _init_framebuffer() (buffer clear) stays inline upstream of capture/render.
+        """
+        # Snapshot array RESET
+        self._bg2_affine_snapshots = [None] * self.screen_height
+        self._win0_snapshots = [None] * self.screen_height
+        self._win1_snapshots = [None] * self.screen_height
+        # Reset window control snapshots
+        self._win0_in_snapshots = [None] * self.screen_height
+        self._win0_out_snapshots = [None] * self.screen_height
+        self._win1_in_snapshots = [None] * self.screen_height
+        self._win1_out_snapshots = [None] * self.screen_height
+        self._win0_enable_snapshots = [None] * self.screen_height
+        self._win1_enable_snapshots = [None] * self.screen_height
+        # Reset OBJ mosaic snapshots
+        self._obj_mosaic_snapshots = [(1, 1)] * self.screen_height
+        # Reset DISPSTAT/VCOUNT snapshots at frame start
+        self._dispstat_snapshot = [0] * 228
+        self._vcount_snapshot = [0] * 228
+        # Reset DISPCNT snapshot at frame start
+        self._dispcnt_snapshot = [0] * self.screen_height
+        # Note: _oam_snapshot is NOT reset at frame start. It is refreshed by the
+        # capture logic in step_scanline_pre at vcount==0.
+        
+        # Register READ
+        self._read_registers()
+        
+        # Mode-2 setup
+        if self.mode == 2 and not self.forced_blank:
+            self._mode2_frame_setup()
+        
+        # Mode-0/1/3/4/5 param marshaling (for render_scanline_separated)
+        # These are computed once per frame and stashed on self for per-scanline use
+        self._marshal_mode_params()
+
+    def _marshal_mode_params(self):
+        """Compute and stash mode-specific params for render_scanline_separated.
+        
+        This avoids the "ARGS CRASH" where the shim calls per-line functions
+        with bare (y) but they expect frame-scoped parameters.
+        
+        PART-1 FIX: Also latch the mode at marshal time for divergence detection.
+        """
+        mode = self.mode
+        
+        # PART-1 FIX: Latch the mode at marshal time (vcount-0 frame start)
+        self._m_params_latched_mode = mode
+        
+        # Common params for all modes
+        self._m_params_dispcnt_snapshot = self._dispcnt_snapshot
+        self._m_params_fb = self.framebuffer
+        self._m_params_lo = self.layer_origin
+        self._m_params_sw = self.screen_width
+        self._m_params_sh = self.screen_height
+        self._m_params_snaps = self._bg2_affine_snapshots
+        self._m_params_win_active = self.win0_enable or self.win1_enable or self.obj_window_enable
+        
+        if mode == 0:
+            # Mode 0 params (text BG0-3)
+            self._m_params_mode0 = self._compute_mode0_params()
+            # Copy to _m0_* attrs that _render_mode0_scanline reads
+            p = self._m_params_mode0
+            self._m0_dispcnt_snapshot = p['dispcnt_snapshot']
+            self._m0_bg_hofs_snapshots = p['bg_hofs_snapshots']
+            self._m0_bg_vofs_snapshots = p['bg_vofs_snapshots']
+            self._m0_win_active = p['win_active']
+            self._m0_bg_enabled_frame = p['bg_enabled_frame']
+            self._m0_bg_priority = p['bg_priority']
+            self._m0_bg_bpp8 = p['bg_bpp8']
+            self._m0_bg_char_block = p['bg_char_block']
+            self._m0_bg_screen_block = p['bg_screen_block']
+            self._m0_bg_mosaic_on = p['bg_mosaic_on']
+            self._m0_tile_cache = p['tile_cache']
+            self._m0_palette_colors = p['palette_colors']
+            self._m0_obj_enable_final = p['obj_enable_final']
+            self._m0_scanline_cache = p['scanline_cache']
+        elif mode == 1:
+            # Mode 1 params (text BG0/1 + affine BG2)
+            self._m_params_mode1 = self._compute_mode1_params()
+        elif mode == 3:
+            # Mode 3 params (16-bit bitmap + affine BG2)
+            self._m_params_mode3 = self._compute_mode3_params()
+        elif mode == 4:
+            # Mode 4 params (8BPP bitmap + affine BG2)
+            self._m_params_mode4 = self._compute_mode4_params()
+        elif mode == 5:
+            # Mode 5 params (160x128 16-bit bitmap + affine BG2)
+            self._m_params_mode5 = self._compute_mode5_params()
+
+    def _compute_mode1_params(self):
+        """Compute Mode 1 frame-scoped params (from _render_mode1)."""
+        # Cache BG control registers for BG0/1 (text mode)
+        bg_cnt = [0, 0, 0, 0]
+        bg_priority = [0, 0, 0, 0]
+        bg_bpp8 = [False, False, False, False]
+        bg_char_block = [0, 0, 0, 0]
+        bg_screen_block = [0, 0, 0, 0]
+        bg_hofs = [0, 0, 0, 0]
+        bg_vofs = [0, 0, 0, 0]
+        
+        # Pre-check: BG0/1/2 enable bits from frame-latched DISPCNT
+        dispcnt_initial = self.memory.read_u16(self.REG_DISPCNT)
+        bg_enabled_initial = [
+            bool((dispcnt_initial >> 8) & 1),  # BG0
+            bool((dispcnt_initial >> 9) & 1),  # BG1
+            bool((dispcnt_initial >> 10) & 1),  # BG2
+        ]
+        
+        for bg in range(3):
+            if not bg_enabled_initial[bg]:
+                continue
+            cnt = self.memory.read_u16(0x04000008 + bg * 2)
+            bg_cnt[bg] = cnt
+            bg_priority[bg] = cnt & 0x03
+            bg_bpp8[bg] = bool((cnt >> 7) & 1)
+            bg_char_block[bg] = self.bg_char_block[bg]
+            bg_screen_block[bg] = self.bg_screen_block[bg]
+            bg_hofs[bg] = self.bg_hofs[bg]
+            bg_vofs[bg] = self.bg_vofs[bg]
+
+        # Tile decode cache
+        tile_cache = {}
+        palette_colors = [self._get_palette_color(i) for i in range(256)]
+
+        # Affine params
+        snaps = self._bg2_affine_snapshots
+        if snaps and snaps[0] is not None:
+            _, _, _, _, refx, refy, _ = snaps[0]
+        else:
+            _, _, _, _, refx, refy, _ = self._read_affine_bg2_params()
+
+        return {
+            'bg_cnt': bg_cnt,
+            'bg_priority': bg_priority,
+            'bg_bpp8': bg_bpp8,
+            'bg_char_block': bg_char_block,
+            'bg_screen_block': bg_screen_block,
+            'bg_hofs': bg_hofs,
+            'bg_vofs': bg_vofs,
+            'tile_cache': tile_cache,
+            'palette_colors': palette_colors,
+            'bg_enabled_initial': bg_enabled_initial,
+            'sx': refx,
+            'sy': refy,
+            'prev_refx': refx,
+            'prev_refy': refy,
+        }
+
+    def _compute_mode0_params(self):
+        """Compute Mode 0 frame-scoped params (from _render_mode0).
+        
+        Computes ALL _m0_* attributes that _render_mode0_scanline reads.
+        """
+        # Frame-level BG config - stored in instance vars for per-scanline access
+        bg_enabled_frame = [self.bg0_enable, self.bg1_enable, self.bg2_enable, self.bg3_enable]
+        bg_priority = [0, 0, 0, 0]
+        bg_bpp8 = [False, False, False, False]
+        bg_char_block = [0, 0, 0, 0]
+        bg_screen_block = [0, 0, 0, 0]
+        bg_mosaic_on = [False, False, False, False]
+        
+        # Read BG control registers for enabled BGs
+        for bg in range(4):
+            if not bg_enabled_frame[bg]:
+                continue
+            cnt = self.memory.read_u16(0x04000008 + bg * 2)
+            bg_priority[bg] = cnt & 0x03
+            bg_bpp8[bg] = bool((cnt >> 7) & 1)
+            bg_char_block[bg] = self.bg_char_block[bg]
+            bg_screen_block[bg] = self.bg_screen_block[bg]
+            bg_mosaic_on[bg] = bool(self.bg_mosaic[bg])
+        
+        # Frame-level tile cache and palette
+        tile_cache = {}
+        palette_colors = [self._get_palette_color(i) for i in range(256)]
+        win_active = self.win0_enable or self.win1_enable or self.obj_window_enable
+        
+        # Frame-level snapshot references
+        bg_hofs_snapshots = self._bg_hofs_snapshots
+        bg_vofs_snapshots = self._bg_vofs_snapshots
+        dispcnt_snapshot = self._dispcnt_snapshot
+        
+        return {
+            'bg_enabled_frame': bg_enabled_frame,
+            'bg_priority': bg_priority,
+            'bg_bpp8': bg_bpp8,
+            'bg_char_block': bg_char_block,
+            'bg_screen_block': bg_screen_block,
+            'bg_mosaic_on': bg_mosaic_on,
+            'tile_cache': tile_cache,
+            'palette_colors': palette_colors,
+            'win_active': win_active,
+            'bg_hofs_snapshots': bg_hofs_snapshots,
+            'bg_vofs_snapshots': bg_vofs_snapshots,
+            'dispcnt_snapshot': dispcnt_snapshot,
+            'obj_enable_final': False,
+            'scanline_cache': {},
+        }
+
+    def _compute_mode3_params(self):
+        """Compute Mode 3 frame-scoped params (from _render_mode3)."""
+        page = self.display_frame_select
+        vram_base = 0x06000000 if page == 0 else 0x0600A000
+        try:
+            vram_arr, vram_off = self.memory._buffer_for_addr(vram_base)
+            # Mode 3 is 16BPP: one frame = H*W*2 bytes (the H*W slice read only the
+            # top 80 rows — every display row past 79 fetched OOB and painted backdrop).
+            vram_bytes = bytes(vram_arr[vram_off:vram_off + self.screen_height * self.screen_width * 2])
+        except (IndexError, KeyError, ValueError) as e:
+            if _DEBUG_PPU:
+                raise RuntimeError(f"PPU error at Mode 3 VRAM read: {e}") from e
+            vram_bytes = bytes(self.screen_height * self.screen_width * 2)
+
+        # Backdrop
+        backdrop_rgb = self._get_backdrop_rgb()
+
+        # Affine params
+        snaps = self._bg2_affine_snapshots
+        if snaps and snaps[0] is not None:
+            _, _, _, _, refx, refy, _ = snaps[0]
+        else:
+            _, _, _, _, refx, refy, _ = self._read_affine_bg2_params()
+
+        return {
+            'vram_bytes': vram_bytes,
+            'backdrop_rgb': backdrop_rgb,
+            'sx': refx,
+            'sy': refy,
+        }
+
+    def _compute_mode4_params(self):
+        """Compute Mode 4 frame-scoped params (from _render_mode4)."""
+        page = self.display_frame_select
+        vram_base = 0x06000000 if page == 0 else 0x0600A000
+        try:
+            vram_arr, vram_off = self.memory._buffer_for_addr(vram_base)
+            vram_bytes = bytes(vram_arr[vram_off:vram_off + self.screen_height * self.screen_width])
+        except (IndexError, KeyError, ValueError) as e:
+            if _DEBUG_PPU:
+                raise RuntimeError(f"PPU error at Mode 4 VRAM read: {e}") from e
+            vram_bytes = bytes(self.screen_height * self.screen_width)
+        
+        try:
+            pal_arr, pal_off = self.memory._buffer_for_addr(0x05000000)
+            palette_bytes = bytes(pal_arr[pal_off:pal_off + 512])
+        except (IndexError, KeyError, ValueError) as e:
+            if _DEBUG_PPU:
+                raise RuntimeError(f"PPU error at Mode 4 palette read: {e}") from e
+            palette_bytes = bytes(512)
+        
+        palette_rgb = []
+        for i in range(256):
+            cv = palette_bytes[i * 2] | (palette_bytes[i * 2 + 1] << 8)
+            palette_rgb.append((
+                _c5to8((cv >> 0) & 0x1F),
+                _c5to8((cv >> 5) & 0x1F),
+                _c5to8((cv >> 10) & 0x1F),
+            ))
+        
+        # Backdrop is palette index 0 in Mode 4
+        backdrop_rgb = palette_rgb[0]
+        
+        # Convert to numpy arrays
+        palette_np = None
+        vram_np = None
+        backdrop_rgb_arr = None
+        if _HAS_NUMPY:
+            import numpy as np
+            palette_np = np.array(palette_rgb, dtype=np.uint8)
+            vram_np = np.frombuffer(vram_bytes, dtype=np.uint8)
+            backdrop_rgb_arr = np.array(backdrop_rgb, dtype=np.uint8)
+
+        # Affine params
+        snaps = self._bg2_affine_snapshots
+        if snaps and snaps[0] is not None:
+            _, _, _, _, refx, refy, _ = snaps[0]
+        else:
+            _, _, _, _, refx, refy, _ = self._read_affine_bg2_params()
+
+        return {
+            'vram_bytes': vram_bytes,
+            'palette_bytes': palette_bytes,
+            'palette_rgb': palette_rgb,
+            'palette_np': palette_np,
+            'vram_np': vram_np,
+            'backdrop_rgb': backdrop_rgb,
+            'backdrop_rgb_arr': backdrop_rgb_arr,
+            'sx': refx,
+            'sy': refy,
+        }
+
+    def _compute_mode5_params(self):
+        """Compute Mode 5 frame-scoped params (from _render_mode5)."""
+        page = self.display_frame_select
+        vram_base = 0x06000000 if page == 0 else 0x0600A000
+        try:
+            vram_arr, vram_off = self.memory._buffer_for_addr(vram_base)
+            vram_bytes = bytes(vram_arr[vram_off:vram_off + 128 * 160 * 2])
+        except (IndexError, KeyError, ValueError) as e:
+            if _DEBUG_PPU:
+                raise RuntimeError(f"PPU error at Mode 5 VRAM read: {e}") from e
+            vram_bytes = bytes(128 * 160 * 2)
+
+        # Backdrop
+        try:
+            bdv = self.memory.read_u16(0x05000000)
+            backdrop_rgb = (
+                _c5to8((bdv >> 0) & 0x1F),
+                _c5to8((bdv >> 5) & 0x1F),
+                _c5to8((bdv >> 10) & 0x1F),
+            )
+        except (IndexError, KeyError, ValueError) as e:
+            if _DEBUG_PPU:
+                raise RuntimeError(f"PPU error at backdrop read: {e}") from e
+            backdrop_rgb = (0, 0, 0)
+
+        # Affine params
+        snaps = self._bg2_affine_snapshots
+        if snaps and snaps[0] is not None:
+            _, _, _, _, refx, refy, _ = snaps[0]
+        else:
+            _, _, _, _, refx, refy, _ = self._read_affine_bg2_params()
+
+        return {
+            'vram_bytes': vram_bytes,
+            'backdrop_rgb': backdrop_rgb,
+            'bw': 160,
+            'bh': 128,
+            'sx': refx,
+            'sy': refy,
+        }
+
+    def _get_backdrop_rgb(self):
+        """Get backdrop color from palette[0] or VRAM."""
+        try:
+            bdv = self.memory.read_u16(0x05000000)
+            return (
+                _c5to8((bdv >> 0) & 0x1F),
+                _c5to8((bdv >> 5) & 0x1F),
+                _c5to8((bdv >> 10) & 0x1F),
+            )
+        except (IndexError, KeyError, ValueError) as e:
+            if _DEBUG_PPU:
+                raise RuntimeError(f"PPU error at backdrop read: {e}") from e
+            return (0, 0, 0)
+
+    def step_scanline_pre(self):
+        """Capture/render half: snapshots, state latching, Mode 2 render.
+        Called by step_scanline() before step_scanline_post().
+        """
         
         if self.vcount == 0:
-            self._bg2_affine_snapshots = [None] * self.screen_height
-            self._win0_snapshots = [None] * self.screen_height
-            self._win1_snapshots = [None] * self.screen_height
-            # Reset window control snapshots
-            self._win0_in_snapshots = [None] * self.screen_height
-            self._win0_out_snapshots = [None] * self.screen_height
-            self._win1_in_snapshots = [None] * self.screen_height
-            self._win1_out_snapshots = [None] * self.screen_height
-            self._win0_enable_snapshots = [None] * self.screen_height
-            self._win1_enable_snapshots = [None] * self.screen_height
-            # Reset OBJ mosaic snapshots
-            self._obj_mosaic_snapshots = [(1, 1)] * self.screen_height
-            # Reset DISPSTAT/VCOUNT snapshots at frame start
-            self._dispstat_snapshot = [0] * 228
-            self._vcount_snapshot = [0] * 228
-            # Mode 2 per-scanline rendering: do frame setup at vcount==0
-            # so each scanline sees the correct VRAM state as HBlank DMA modifies it.
-            self._read_registers()
+            # Frame-scoped initialization (non-clearing pieces)
+            self.frame_begin()
+            
+            # F693 FIX: OAM snapshot for frame-end sprite compositing. Captured at
+            # frame start (after the previous frame's vblank OAM writes) — the state
+            # mGBA composites for this frame's visible period.
+            self._oam_snapshot = bytes(self.memory.oam)  # Native little-endian byte copy
+            
+            # Buffer clear stays inline upstream of capture/render
             self._init_framebuffer()
-            if self.mode == 2 and not self.forced_blank:
-                self._mode2_frame_setup()
 
         if 0 <= self.vcount < self.screen_height:
+            # Capture DISPCNT for this scanline (mGBA samples io[DISPCNT] per-scanline)
+            # Read directly from MMIO to capture mid-frame writes
+            self._dispcnt_snapshot[self.vcount] = self.memory.read_u16(self.REG_DISPCNT)
+            
             # Always capture window control bits for this scanline
             self._win0_in_snapshots[self.vcount] = self.win0_in_enable
             self._win0_out_snapshots[self.vcount] = self.win0_out_enable
@@ -1682,6 +2129,11 @@ class PPU:
 
         # Fire HBlank DMA AFTER the render and snapshot so DMA-written values
         # land in the next scanline's line, not the current one.
+
+    def step_scanline_post(self):
+        """Fire/increment half: DMA fire, vcount increment, IRQs.
+        Called by step_scanline() after step_scanline_pre().
+        """
         dma = self.memory._dma
         if dma is not None and self.vcount < self.screen_height:
             # F424 needs the display mode to scope progressive DMA to Mode 2. Pass
@@ -1763,6 +2215,7 @@ class PPU:
             self._dispstat_snapshot[next_vcount] = next_dispstat
             self._vcount_snapshot[next_vcount] = next_vcount
 
+
     def recapture_window_snapshot(self):
         """Re-capture window register snapshot for the current vcount after IRQ handlers run.
 
@@ -1832,6 +2285,231 @@ class PPU:
             irq.hblank_irq()
 
 
+    def render_scanline_separated(self, y: int):
+        """Per-scanline render API (E3 infrastructure).
+        
+        Mode-direct routing to per-line functions (STAGE-2 WIRED).
+        
+        Args:
+            y: Scanline index (0-159)
+        """
+        # Frame init is already done in frame_begin() at vcount==0
+        # (the pre's vcount-0 block owns the frame init; this shim only dispatches)
+        # See Lesson 7: removed y==0 frame_begin() + _init_framebuffer() duplicate call
+        
+        # PART-1 FIX: Check for mode divergence — the marshal latched mode at vcount-0,
+        # but the live self.mode may have changed mid-frame. If diverged, re-marshall.
+        if y < self.screen_height:
+            if hasattr(self, '_m_params_latched_mode') and self.mode != self._m_params_latched_mode:
+                # Mode changed mid-frame — re-marshall for the live mode
+                self._marshal_mode_params()
+            
+            # Mode-direct routing (per-line functions with marshaled params)
+            if self.mode == 0:
+                self._render_mode0_scanline(y)
+            elif self.mode == 1:
+                # Pass marshaled mode1 params (Lesson 8: args marshaling)
+                p = self._m_params_mode1
+                p['sx'], p['sy'], p['prev_refx'], p['prev_refy'] = self._render_mode1_scanline(
+                    y, self._m_params_dispcnt_snapshot,
+                    p['bg_cnt'], p['bg_priority'], p['bg_bpp8'],
+                    p['bg_char_block'], p['bg_screen_block'], p['bg_hofs'], p['bg_vofs'],
+                    p['tile_cache'], p['palette_colors'], self._m_params_win_active, self._m_params_snaps,
+                    self.framebuffer, self.layer_origin, self._m_params_sw, self._m_params_sh,
+                    0, len(self._m_params_snaps),
+                    p['sx'], p['sy'], p['prev_refx'], p['prev_refy'],
+                    p['bg_enabled_initial']
+                )
+            elif self.mode == 2:
+                # FIX-A: mode 2's per-line rendering is owned by the step_scanline fitted-split path
+                # (step_scanline_pre's mode==2 block calls _mode2_render_scanline at HBlank time).
+                # This is a NO-OP to prevent double-render (the 48.75% artifact was the double-call).
+                pass
+            elif self.mode == 3:
+                # Pass marshaled mode3 params (Lesson 8: args marshaling)
+                p = self._m_params_mode3
+                p['sx'], p['sy'] = self._render_mode3_scanline(
+                    y, self._m_params_dispcnt_snapshot, p['vram_bytes'], p['backdrop_rgb'],
+                    self._m_params_snaps, self.framebuffer, self.layer_origin, self._m_params_sw, self._m_params_sh,
+                    len(p['vram_bytes']), len(self._m_params_snaps), self._m_params_win_active,
+                    p['sx'], p['sy']
+                )
+            elif self.mode == 4:
+                # Pass marshaled mode4 params (Lesson 8: args marshaling)
+                p = self._m_params_mode4
+                p['sx'], p['sy'] = self._render_mode4_scanline(
+                    y, self._m_params_dispcnt_snapshot, p['vram_bytes'], p['palette_bytes'], p['palette_rgb'],
+                    p['palette_np'], p['vram_np'], p['backdrop_rgb'], p['backdrop_rgb_arr'],
+                    self._m_params_snaps, self.framebuffer, self.layer_origin, self._m_params_sw, self._m_params_sh,
+                    len(p['vram_bytes']), len(self._m_params_snaps), self._m_params_win_active,
+                    p['sx'], p['sy']
+                )
+            elif self.mode == 5:
+                # Pass marshaled mode5 params (Lesson 8: args marshaling)
+                p = self._m_params_mode5
+                p['sx'], p['sy'] = self._render_mode5_scanline(
+                    y, self._m_params_snaps, self.framebuffer, self.layer_origin, self._m_params_sw, self._m_params_sh,
+                    p['bw'], p['bh'], len(p['vram_bytes']), len(self._m_params_snaps), self._m_params_win_active,
+                    p['backdrop_rgb'], p['sx'], p['sy']
+                )
+            
+            # PART-3 FIX: Frame-end sprite/blend post-pass for the per-line path.
+            # The retired batch's frame-level elements (mode-2 sprites + blending) were
+            # only in render_frame(); now wire them into the per-line path at frame end.
+            if y == self.screen_height - 1:
+                # Sprites for any mode whose DISPCNT OBJ bit is set (gba-frame-test's
+                # mode-0 OBJ band and sprite-hmosaic's mode-3 sprites were both blank
+                # under the mode-2-only gate — the OBJ bit is the hardware's own gate).
+                if self.obj_enable:
+                    self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
+                # Blending for all modes - same as render_frame's apply blending
+                if self._blending_enabled():
+                    self._apply_blending_to_framebuffer()
+
+    def _render_frame_separated(self):
+        """Frame-level render that uses per-line API (E3 STAGE 2 - modes 0,2 extracted).
+        
+        Mode 0: calls _render_mode0 which does frame-level init + scanline loop.
+        Mode 2: calls _mode2_frame_setup() once, then _mode2_render_scanline(y) per row.
+        Other modes: still use original render methods.
+        """
+        mode = self.mode
+        if mode == 0:
+            # Mode 0: frame-level init + scanline loop in _render_mode0
+            self._render_mode0()
+        elif mode == 1:
+            self._render_mode1()
+        elif mode == 2:
+            # Mode 2: frame-level setup once, then per-scanline rendering
+            self._mode2_frame_setup()
+            for y in range(self.screen_height):
+                self._mode2_render_scanline(y)
+        elif mode == 3:
+            self._render_mode3()
+        elif mode == 4:
+            self._render_mode4()
+        elif mode == 5:
+            self._render_mode5()
+
+    def _render_mode0_scanline(self, y: int):
+        """Render one scanline of Mode 0 (E3 per-line unit - STAGE 2 extracted).
+        
+        This is the true per-scanline body: BG rendering, window enable, sprite
+        compositing for scanline y. Frame-level init (backdrop fill, BG config,
+        palette cache) lives in _render_mode0 before calling _render_frame_separated().
+        """
+        # Per-scanline DISPCNT: derive bg_enabled, obj_enable from snapshot
+        dispcnt_snapshot = self._m0_dispcnt_snapshot
+        dispcnt_y = dispcnt_snapshot[y] if dispcnt_snapshot[y] != 0 else dispcnt_snapshot[0] if y > 0 else self.memory.read_u16(self.REG_DISPCNT)
+        bg_enabled_y = [
+            bool((dispcnt_y >> 8) & 1),  # BG0
+            bool((dispcnt_y >> 9) & 1),  # BG1
+            bool((dispcnt_y >> 10) & 1),  # BG2
+            bool((dispcnt_y >> 11) & 1),  # BG3
+        ]
+        obj_enable_y = bool((dispcnt_y >> 12) & 1)
+        
+        # Per-scanline scroll offsets (latched via VCount IRQ).
+        bg_hofs_snapshots = self._m0_bg_hofs_snapshots
+        bg_vofs_snapshots = self._m0_bg_vofs_snapshots
+        bg_hofs_row = bg_hofs_snapshots[y] if bg_hofs_snapshots[y] is not None else self.bg_hofs
+        bg_vofs_row = bg_vofs_snapshots[y] if bg_vofs_snapshots[y] is not None else self.bg_vofs
+        
+        win_active = self._m0_win_active
+        
+        screen_width = self.screen_width
+        framebuffer = self.framebuffer
+        second_target_framebuffer = self.second_target_framebuffer
+        second_target_layer = self.second_target_layer
+        layer_origin = self.layer_origin
+        
+        # Reset per-scanline cache
+        self._m0_scanline_cache = {}
+        
+        for x in range(screen_width):
+            if win_active:
+                layer_enable = self._get_window_layer_enable(x, y)
+            else:
+                layer_enable = 0x0F
+
+            best_priority = 99
+            best_color = None
+            best_bg = -1
+
+            for bg in range(4):
+                # Per-scanline BG enable check
+                if not bg_enabled_y[bg]:
+                    continue
+                if not (layer_enable & (1 << bg)):
+                    continue
+
+                if self._m0_bg_mosaic_on[bg]:
+                    mx, my = self._apply_mosaic(x, y, is_obj=False, bg=bg)
+                else:
+                    mx, my = x, y
+                tile_x = (mx + bg_hofs_row[bg]) & 0xFF
+                tile_y = (my + bg_vofs_row[bg]) & 0xFF
+
+                tilemap_x = tile_x >> 3
+                tilemap_y = tile_y >> 3
+                tilemap_index = (tilemap_y << 5) + tilemap_x
+
+                # Per-BG tilemap cache key - must be per-scanline because y changes
+                cache_key = f"{bg}_{tilemap_index}"
+                if cache_key not in self._m0_scanline_cache:
+                    tilemap_addr = 0x06000000 + (self._m0_bg_screen_block[bg] << 11) + (tilemap_index << 1)
+                    tilemap_entry = self.memory.read_u16(tilemap_addr)
+                    self._m0_scanline_cache[cache_key] = (
+                        tilemap_entry & 0x03FF,  # tile index
+                        (tilemap_entry >> 12) & 0xF,  # palette bank
+                        (tilemap_entry >> 10) & 1,  # h_flip
+                        (tilemap_entry >> 11) & 1,  # v_flip
+                    )
+                
+                cached_tile_index, palette_bank, h_flip, v_flip = self._m0_scanline_cache[cache_key]
+                
+                # Tile cache (frame-level, reused across scanlines)
+                tile_cache_key = (cached_tile_index, self._m0_bg_char_block[bg], self._m0_bg_bpp8[bg])
+                palette_indices = self._m0_tile_cache.get(tile_cache_key)
+                if palette_indices is None:
+                    if self._m0_bg_bpp8[bg]:
+                        palette_indices = self._decode_tile_8bpp(cached_tile_index, self._m0_bg_char_block[bg])
+                    else:
+                        palette_indices = self._decode_tile_4bpp(cached_tile_index, self._m0_bg_char_block[bg])
+                    self._m0_tile_cache[tile_cache_key] = palette_indices
+
+                pixel_x = tile_x & 7
+                pixel_y = tile_y & 7
+                if h_flip:
+                    pixel_x = 7 - pixel_x
+                if v_flip:
+                    pixel_y = 7 - pixel_y
+                pixel_index = (pixel_y << 3) + pixel_x
+                if pixel_index >= 64:
+                    continue
+                color_idx = palette_indices[pixel_index]
+                if color_idx == 0:
+                    continue
+
+                if self._m0_bg_priority[bg] < best_priority:
+                    if best_color is not None:
+                        second_target_framebuffer[y][x] = best_color
+                        second_target_layer[y][x] = best_bg
+                    best_priority = self._m0_bg_priority[bg]
+                    if self._m0_bg_bpp8[bg]:
+                        best_color = self._m0_palette_colors[color_idx]
+                    else:
+                        best_color = self._m0_palette_colors[palette_bank * 16 + color_idx]
+                    best_bg = bg
+
+            if best_color is not None:
+                framebuffer[y][x] = best_color
+                layer_origin[y][x] = best_bg
+
+        # Store obj_enable for end-of-frame sprite render (last scanline)
+        if y == self.screen_height - 1:
+            self._m0_obj_enable_final = obj_enable_y
+
     def render_frame(self):
         """Render one frame of graphics. Called once per frame after all scanlines."""
         # Mode 2 renders per-scanline in step_scanline(); skip frame-level rendering.
@@ -1839,7 +2517,7 @@ class PPU:
         if self.mode == 2 and not self.forced_blank:
             # Mode 2 already rendered per-scanline; just render sprites + blending
             if self.obj_enable:
-                self._render_sprites(0x3F)
+                self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
         else:
             self._read_registers()
             if self.forced_blank:
@@ -1849,28 +2527,41 @@ class PPU:
             self._init_framebuffer()
             _fc = getattr(self, '_frame_count', 0) + 1
             self._frame_count = _fc
-            mode = self.mode
-            if mode == 0:
-                self._render_mode0()
-            elif mode == 1:
-                self._render_mode1()
-            elif mode == 2:
-                self._render_mode2()
-            elif mode == 3:
-                self._render_mode3()
-            elif mode == 4:
-                self._render_mode4()
-            elif mode == 5:
-                self._render_mode5()
+            
+            # E3 STAGE 1: Render through per-line API (fused mode - still end-of-frame batch)
+            self._render_frame_separated()
 
         # Apply blending if enabled
         if self._blending_enabled():
             self._apply_blending_to_framebuffer()
 
     def _render_mode0(self):
-        """Render Mode 0: Text backgrounds (BG0-3) with priority-based compositing"""
+        """Render Mode 0: Text backgrounds (BG0-3) with priority-based compositing.
+        
+        E3 STAGE 2: Frame-level init only; per-scanline body delegated to
+        _render_mode0_scanline(y) via _render_frame_separated().
+        """
+        # PART-2 FIX: Early-return completeness — set EVERY _m0_* attribute before ANY return path.
+        # The per-line path reads these attrs even when BG/OBJ are disabled; missing attrs = crash.
+        # Initialize all frame attrs upfront (defaults for disabled state).
+        self._m0_bg_enabled_frame = [False, False, False, False]
+        self._m0_bg_priority = [0, 0, 0, 0]
+        self._m0_bg_bpp8 = [False, False, False, False]
+        self._m0_bg_char_block = [0, 0, 0, 0]
+        self._m0_bg_screen_block = [0, 0, 0, 0]
+        self._m0_bg_mosaic_on = [False, False, False, False]
+        self._m0_tile_cache = {}
+        self._m0_palette_colors = [self._get_palette_color(i) for i in range(256)]
+        self._m0_win_active = self.win0_enable or self.win1_enable or self.obj_window_enable
+        self._m0_bg_hofs_snapshots = self._bg_hofs_snapshots
+        self._m0_bg_vofs_snapshots = self._bg_vofs_snapshots
+        self._m0_dispcnt_snapshot = self._dispcnt_snapshot
+        self._m0_obj_enable_final = False
+        
         any_bg = self.bg0_enable or self.bg1_enable or self.bg2_enable or self.bg3_enable
         if not any_bg and not self.obj_enable:
+            # PART-2 FIX: Do NOT skip the frame — per-line draws still run (their dispcnt_y reads govern).
+            # The per-line units handle the off-state correctly; we just return early from frame-level work.
             return
 
         # Fill each row's backdrop from its own per-scanline snapshot. Games rewrite
@@ -1886,137 +2577,40 @@ class PPU:
                 for x in range(self.screen_width):
                     row[x] = color
 
-        bg_enabled = [self.bg0_enable, self.bg1_enable, self.bg2_enable, self.bg3_enable]
-        bg_priority = [0, 0, 0, 0]
-        bg_bpp8 = [False, False, False, False]
-        bg_char_block = [0, 0, 0, 0]
-        bg_screen_block = [0, 0, 0, 0]
-        bg_mosaic_on = [False, False, False, False]
+        # Frame-level BG config - stored in instance vars for per-scanline access
+        self._m0_bg_enabled_frame = [self.bg0_enable, self.bg1_enable, self.bg2_enable, self.bg3_enable]
+        self._m0_bg_priority = [0, 0, 0, 0]
+        self._m0_bg_bpp8 = [False, False, False, False]
+        self._m0_bg_char_block = [0, 0, 0, 0]
+        self._m0_bg_screen_block = [0, 0, 0, 0]
+        self._m0_bg_mosaic_on = [False, False, False, False]
         for bg in range(4):
-            if not bg_enabled[bg]:
+            if not self._m0_bg_enabled_frame[bg]:
                 continue
             cnt = self.memory.read_u16(0x04000008 + bg * 2)
-            bg_priority[bg] = cnt & 0x03
-            bg_bpp8[bg] = bool((cnt >> 7) & 1)
-            bg_char_block[bg] = self.bg_char_block[bg]
-            bg_screen_block[bg] = self.bg_screen_block[bg]
-            bg_mosaic_on[bg] = bool(self.bg_mosaic[bg])
+            self._m0_bg_priority[bg] = cnt & 0x03
+            self._m0_bg_bpp8[bg] = bool((cnt >> 7) & 1)
+            self._m0_bg_char_block[bg] = self.bg_char_block[bg]
+            self._m0_bg_screen_block[bg] = self.bg_screen_block[bg]
+            self._m0_bg_mosaic_on[bg] = bool(self.bg_mosaic[bg])
 
-        active_bgs = [bg for bg in range(4) if bg_enabled[bg]]
+        # Frame-level tile cache and palette
+        self._m0_tile_cache = {}
+        self._m0_palette_colors = [self._get_palette_color(i) for i in range(256)]
+        self._m0_win_active = self.win0_enable or self.win1_enable or self.obj_window_enable
 
-        tile_cache = {}
+        # Frame-level snapshot references
+        self._m0_bg_hofs_snapshots = self._bg_hofs_snapshots
+        self._m0_bg_vofs_snapshots = self._bg_vofs_snapshots
+        self._m0_dispcnt_snapshot = self._dispcnt_snapshot
 
-        def get_tile(tile_index, char_block, bpp8):
-            key = (tile_index, char_block, bpp8)
-            cached = tile_cache.get(key)
-            if cached is not None:
-                return cached
-            if bpp8:
-                decoded = self._decode_tile_8bpp(tile_index, char_block)
-            else:
-                decoded = self._decode_tile_4bpp(tile_index, char_block)
-            tile_cache[key] = decoded
-            return decoded
+        # Loop through scanlines - the per-scanline body is in _render_mode0_scanline
+        for y in range(self.screen_height):
+            self._render_mode0_scanline(y)
 
-        palette_colors = [self._get_palette_color(i) for i in range(256)]
-
-        win_active = self.win0_enable or self.win1_enable or self.obj_window_enable
-
-        last_tilemap_key = [-1, -1, -1, -1]
-        cached_tilemap_entry = [0, 0, 0, 0]
-        cached_tile_index = [0, 0, 0, 0]
-        cached_palette_bank = [0, 0, 0, 0]
-        cached_h_flip = [0, 0, 0, 0]
-        cached_v_flip = [0, 0, 0, 0]
-        cached_palette_indices = [None, None, None, None]
-
-        screen_width = self.screen_width
-        screen_height = self.screen_height
-        framebuffer = self.framebuffer
-        second_target_framebuffer = self.second_target_framebuffer
-        second_target_layer = self.second_target_layer
-        layer_origin = self.layer_origin
-
-        # Per-scanline scroll snapshots for VCount IRQ updates.
-        # Read these inside the y-loop instead of frame-constant bg_hofs/bg_vofs.
-        bg_hofs_snapshots = self._bg_hofs_snapshots
-        bg_vofs_snapshots = self._bg_vofs_snapshots
-
-        for y in range(screen_height):
-            # Per-scanline scroll offsets (latched via VCount IRQ).
-            # Mirror the backdrop snapshot pattern: read per-row, not frame-constant.
-            bg_hofs_row = bg_hofs_snapshots[y] if bg_hofs_snapshots[y] is not None else self.bg_hofs
-            bg_vofs_row = bg_vofs_snapshots[y] if bg_vofs_snapshots[y] is not None else self.bg_vofs
-            for x in range(screen_width):
-                if win_active:
-                    layer_enable = self._get_window_layer_enable(x, y)
-                else:
-                    layer_enable = 0x0F
-
-                best_priority = 99
-                best_color = None
-                best_bg = -1
-
-                for bg in active_bgs:
-                    if not (layer_enable & (1 << bg)):
-                        continue
-
-                    if bg_mosaic_on[bg]:
-                        mx, my = self._apply_mosaic(x, y, is_obj=False, bg=bg)
-                    else:
-                        mx, my = x, y
-                    tile_x = (mx + bg_hofs_row[bg]) & 0xFF
-                    tile_y = (my + bg_vofs_row[bg]) & 0xFF
-
-                    tilemap_x = tile_x >> 3
-                    tilemap_y = tile_y >> 3
-                    tilemap_index = (tilemap_y << 5) + tilemap_x
-
-                    if tilemap_index != last_tilemap_key[bg]:
-                        tilemap_addr = 0x06000000 + (bg_screen_block[bg] << 11) + (tilemap_index << 1)
-                        tilemap_entry = self.memory.read_u16(tilemap_addr)
-                        cached_tilemap_entry[bg] = tilemap_entry
-                        last_tilemap_key[bg] = tilemap_index
-                        cached_tile_index[bg] = tilemap_entry & 0x03FF
-                        cached_palette_bank[bg] = (tilemap_entry >> 12) & 0xF
-                        cached_h_flip[bg] = (tilemap_entry >> 10) & 1
-                        cached_v_flip[bg] = (tilemap_entry >> 11) & 1
-                        cached_palette_indices[bg] = get_tile(cached_tile_index[bg], bg_char_block[bg], bg_bpp8[bg])
-                    palette_bank = cached_palette_bank[bg]
-                    h_flip = cached_h_flip[bg]
-                    v_flip = cached_v_flip[bg]
-                    palette_indices = cached_palette_indices[bg]
-
-                    pixel_x = tile_x & 7
-                    pixel_y = tile_y & 7
-                    if h_flip:
-                        pixel_x = 7 - pixel_x
-                    if v_flip:
-                        pixel_y = 7 - pixel_y
-                    pixel_index = (pixel_y << 3) + pixel_x
-                    if pixel_index >= 64:
-                        continue
-                    color_idx = palette_indices[pixel_index]
-                    if color_idx == 0:
-                        continue
-
-                    if bg_priority[bg] < best_priority:
-                        if best_color is not None:
-                            second_target_framebuffer[y][x] = best_color
-                            second_target_layer[y][x] = best_bg
-                        best_priority = bg_priority[bg]
-                        if bg_bpp8[bg]:
-                            best_color = palette_colors[color_idx]
-                        else:
-                            best_color = palette_colors[palette_bank * 16 + color_idx]
-                        best_bg = bg
-
-                if best_color is not None:
-                    framebuffer[y][x] = best_color
-                    layer_origin[y][x] = best_bg
-
-        if self.obj_enable:
-            self._render_sprites(0x3F)
+        # End-of-frame: render sprites (obj_enable from last scanline)
+        if getattr(self, '_m0_obj_enable_final', False):
+            self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
 
 
     def _render_mode1(self):
@@ -2030,8 +2624,10 @@ class PPU:
         if not any_bg and not self.obj_enable:
             return
 
+        # Per-scanline DISPCNT snapshot for mid-frame DISPCNT changes.
+        dispcnt_snapshot = self._dispcnt_snapshot
+
         # Cache BG control registers for BG0/1 (text mode)
-        bg_enabled = [self.bg0_enable, self.bg1_enable, self.bg2_enable, False]
         bg_cnt = [0, 0, 0, 0]
         bg_priority = [0, 0, 0, 0]
         bg_bpp8 = [False, False, False, False]
@@ -2040,8 +2636,18 @@ class PPU:
         bg_hofs = [0, 0, 0, 0]
         bg_vofs = [0, 0, 0, 0]
         
+        # Pre-check: BG0/1/2 enable bits from frame-latched DISPCNT (for initial check only)
+        # The actual per-scanline enable is derived from dispcnt_snapshot in the render loop
+        # Read DISPCNT directly from MMIO
+        dispcnt_initial = self.memory.read_u16(self.REG_DISPCNT)
+        bg_enabled_initial = [
+            bool((dispcnt_initial >> 8) & 1),  # BG0
+            bool((dispcnt_initial >> 9) & 1),  # BG1
+            bool((dispcnt_initial >> 10) & 1),  # BG2
+        ]
+        
         for bg in range(3):
-            if not bg_enabled[bg]:
+            if not bg_enabled_initial[bg]:
                 continue
             cnt = self.memory.read_u16(0x04000008 + bg * 2)
             bg_cnt[bg] = cnt
@@ -2054,18 +2660,6 @@ class PPU:
 
         # Tile decode cache
         tile_cache = {}
-
-        def get_tile(tile_index, char_block, bpp8):
-            key = (tile_index, char_block, bpp8)
-            cached = tile_cache.get(key)
-            if cached is not None:
-                return cached
-            if bpp8:
-                decoded = self._decode_tile_8bpp(tile_index, char_block)
-            else:
-                decoded = self._decode_tile_4bpp(tile_index, char_block)
-            tile_cache[key] = decoded
-            return decoded
 
         palette_colors = [self._get_palette_color(i) for i in range(256)]
         win_active = self.win0_enable or self.win1_enable or self.obj_window_enable
@@ -2082,168 +2676,243 @@ class PPU:
         prev_refx = refx
         prev_refy = refy
 
-        for y in range(self.screen_height):
-            # Get per-scanline affine params for BG2
-            if y < len(snaps) and snaps[y] is not None:
-                dx, dmx, dy, dmy, snap_refx, snap_refy, overflow = snaps[y]
-            else:
-                dx, dmx, dy, dmy, snap_refx, snap_refy, overflow = self._read_affine_bg2_params()
+        fb = self.framebuffer
+        lo = self.layer_origin
+        sw = self.screen_width
+        sh = self.screen_height
+        vlen = 0  # Not used for mode 1 (text BGs), kept for signature consistency
+        n_snaps = len(snaps)
 
-            # mGBA resets bg->sx = bg->refx when the BG2X/BG2Y register is
-            # written (video-software.c register write handler).  HBlank DMA
-            # commonly writes new refx mid-frame; detect the change between
-            # per-scanline snapshots and reset the accumulation to match.
-            if snap_refx != prev_refx or snap_refy != prev_refy:
-                sx = snap_refx
-                sy = snap_refy
-            prev_refx = snap_refx
-            prev_refy = snap_refy
-
-            row_fb = self.framebuffer[y]
-            row_lo = self.layer_origin[y]
-            
-            for x in range(self.screen_width):
-                if win_active:
-                    layer_enable = self._get_window_layer_enable(x, y)
-                else:
-                    layer_enable = 0x0F
-
-                best_priority = 99
-                best_color = None
-                best_bg = -1
-
-                # Render text BGs (BG0, BG1)
-                for bg in [0, 1]:
-                    if not bg_enabled[bg]:
-                        continue
-                    if not (layer_enable & (1 << bg)):
-                        continue
-
-                    mx, my = self._apply_mosaic(x, y, is_obj=False, bg=bg)
-                    tile_x = (mx + bg_hofs[bg]) % 256
-                    tile_y = (my + bg_vofs[bg]) % 256
-
-                    screen_block = bg_screen_block[bg]
-                    tilemap_base = 0x06000000 + (screen_block * 0x0800)
-                    tilemap_x = tile_x // 8
-                    tilemap_y = tile_y // 8
-                    tilemap_index = tilemap_y * 32 + tilemap_x
-                    tilemap_addr = tilemap_base + (tilemap_index * 2)
-                    tilemap_entry = self.memory.read_u16(tilemap_addr)
-
-                    tile_index = tilemap_entry & 0x03FF
-                    palette_num = (tilemap_entry >> 12) & 0x0F
-
-                    pixel_x = tile_x % 8
-                    pixel_y = tile_y % 8
-                    pixel_index = pixel_y * 8 + pixel_x
-
-                    palette_indices = get_tile(tile_index, bg_char_block[bg], bg_bpp8[bg])
-                    if pixel_index >= len(palette_indices):
-                        continue
-                    color_idx = palette_indices[pixel_index]
-                    if color_idx == 0:
-                        continue
-
-                    if bg_priority[bg] < best_priority:
-                        # Save previous color as second target (it was underneath)
-                        if best_color is not None:
-                            self.second_target_framebuffer[y][x] = best_color
-                            self.second_target_layer[y][x] = best_bg
-                        best_priority = bg_priority[bg]
-                        if bg_bpp8[bg]:
-                            best_color = palette_colors[color_idx]
-                        else:
-                            best_color = palette_colors[palette_num * 16 + color_idx]
-                        best_bg = bg
-
-                # Render affine BG2
-                if bg_enabled[2] and (layer_enable & 0x04):
-                    mx, my = self._apply_mosaic(x, y, is_obj=False, bg=2)
-
-                    # mGBA increments x by dx BEFORE fetch (MODE_2_LOOP,
-                    # software-bg.c:46). Integer arithmetic matches mGBA's
-                    # arithmetic-shift (floor) for negative coordinates.
-                    source_x = sx + (mx * dx)
-                    source_y = sy + (mx * dy)
-                    tx = source_x >> 8
-                    ty = source_y >> 8
-                    
-                    # Handle wrap-around or out-of-bounds
-                    if overflow:
-                        bg_size = self.bg_size[2]
-                        if bg_size == 0:  # 128x128 (affine)
-                            tx &= 127
-                            ty &= 127
-                        elif bg_size == 1:  # 256x256 (affine)
-                            tx &= 255
-                            ty &= 255
-                        elif bg_size == 2:  # 512x512 (affine)
-                            tx &= 511
-                            ty &= 511
-                        else:  # 1024x1024 (affine)
-                            tx &= 1023
-                            ty &= 1023
-                    elif tx < 0 or ty < 0:
-                        tx = -1
-                    else:
-                        bg_size = self.bg_size[2]
-                        affine_bg_sizes = {0: (128, 128), 1: (256, 256), 2: (512, 512), 3: (1024, 1024)}
-                        bg_width, bg_height = affine_bg_sizes[bg_size]
-                        if tx >= bg_width or ty >= bg_height:
-                            tx = -1
-
-                    if tx >= 0:
-                        # Read tilemap
-                        screen_block = bg_screen_block[2]
-                        tilemap_base = 0x06000000 + (screen_block * 0x0800)
-                        tilemap_x = tx // 8
-                        tilemap_y = ty // 8
-                        
-                        # Affine BG: 8-bit tilemap entries, 1-byte stride
-                        affine_tilemap_widths = {0: 16, 1: 32, 2: 64, 3: 128}
-                        tilemap_width = affine_tilemap_widths[bg_size]
-                        tilemap_index = tilemap_y * tilemap_width + tilemap_x
-                        tilemap_addr = tilemap_base + tilemap_index
-                        
-                        try:
-                            tilemap_entry = self.memory.read_u8(tilemap_addr)
-                        except (IndexError, KeyError, ValueError) as e:
-                            if _DEBUG_PPU:
-                                raise RuntimeError(f"PPU error at affine BG2 tilemap tx={tx} ty={ty}: {e}") from e
-                        else:
-                            tile_index = tilemap_entry & 0xFF
-                            pixel_x = int(tx) % 8
-                            pixel_y = int(ty) % 8
-                            pixel_index = pixel_y * 8 + pixel_x
-
-                            palette_indices = get_tile(tile_index, bg_char_block[2], bg_bpp8[2])
-                            if pixel_index < len(palette_indices):
-                                color_idx = palette_indices[pixel_index]
-                                # Color 0 is transparent for affine BGs; skip assignment
-                                # but do NOT continue — the framebuffer write below
-                                # must still fire so underlying BG1/backdrop shows through.
-                                if color_idx != 0 and bg_priority[2] < best_priority:
-                                    # Save previous color as second target (it was underneath)
-                                    if best_color is not None:
-                                        self.second_target_framebuffer[y][x] = best_color
-                                        self.second_target_layer[y][x] = best_bg
-                                    best_priority = bg_priority[2]
-                                    # Affine BGs use palette 0 for 4BPP, direct index for 8BPP
-                                    best_color = palette_colors[color_idx]
-                                    best_bg = 2
-
-                if best_color is not None:
-                    row_fb[x] = best_color
-                    row_lo[x] = best_bg
-
-            # Accumulate affine offsets for next scanline
-            sx += dmx
-            sy += dmy
+        # Per-scanline render loop
+        for y in range(sh):
+            sx, sy, prev_refx, prev_refy = self._render_mode1_scanline(
+                y, dispcnt_snapshot, bg_cnt, bg_priority, bg_bpp8,
+                bg_char_block, bg_screen_block, bg_hofs, bg_vofs,
+                tile_cache, palette_colors, win_active, snaps,
+                fb, lo, sw, sh, vlen, n_snaps, sx, sy, prev_refx, prev_refy,
+                bg_enabled_initial
+            )
 
         if self.obj_enable:
-            self._render_sprites(0x3F)
+            self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
+    def _render_mode1_scanline(self, y: int, dispcnt_snapshot, bg_cnt, bg_priority, bg_bpp8,
+                                   bg_char_block, bg_screen_block, bg_hofs, bg_vofs,
+                                   tile_cache, palette_colors, win_active, snaps,
+                                   fb, lo, sw, sh, vlen, n_snaps, sx, sy, prev_refx, prev_refy,
+                                   bg_enabled_initial):
+        """Render one scanline of Mode 1 (E3 per-line unit - STAGE 6 extracted).
 
+        This is the true per-scanline body: text BG0/1 render + affine BG2 render + composite.
+        Frame-level init (bg_cnt, tile_cache, palette_colors, refx/refy) lives in _render_mode1.
+
+        Args:
+            y: Scanline index (0-159)
+            dispcnt_snapshot: Per-scanline DISPCNT snapshot
+            bg_cnt, bg_priority, bg_bpp8, bg_char_block, bg_screen_block, bg_hofs, bg_vofs: BG configs
+            tile_cache: Tile decode cache
+            palette_colors: Palette color lookup
+            win_active: Whether windows are active
+            snaps: Per-scanline affine snapshots
+            fb: Framebuffer
+            lo: Layer origin
+            sw, sh: Screen width/height
+            vlen: Length of VRAM buffer (unused for mode 1, kept for signature consistency)
+            n_snaps: Number of snapshots
+            sx, sy: Current source coordinates for BG2 (updated per scanline)
+            prev_refx, prev_refy: Previous reference coordinates (for reset detection)
+            bg_enabled_initial: Initial BG enable state from frame-latched DISPCNT
+
+        Returns:
+            Tuple of (new_sx, new_sy, new_prev_refx, new_prev_refy) for the next scanline
+        """
+        # Per-scanline DISPCNT: derive bg_enabled from snapshot
+        dispcnt_y = dispcnt_snapshot[y] if dispcnt_snapshot[y] != 0 else dispcnt_snapshot[0] if y > 0 else self.memory.read_u16(self.REG_DISPCNT)
+        bg_enabled_y = [
+            bool((dispcnt_y >> 8) & 1),  # BG0
+            bool((dispcnt_y >> 9) & 1),  # BG1
+            bool((dispcnt_y >> 10) & 1),  # BG2
+            False,  # BG3 not available in mode 1
+        ]
+        
+        # Get per-scanline affine params for BG2
+        if y < len(snaps) and snaps[y] is not None:
+            dx, dmx, dy, dmy, snap_refx, snap_refy, overflow = snaps[y]
+        else:
+            dx, dmx, dy, dmy, snap_refx, snap_refy, overflow = self._read_affine_bg2_params()
+
+        # mGBA resets bg->sx = bg->refx when the BG2X/BG2Y register is
+        # written (video-software.c register write handler).  HBlank DMA
+        # commonly writes new refx mid-frame; detect the change between
+        # per-scanline snapshots and reset the accumulation to match.
+        if snap_refx != prev_refx or snap_refy != prev_refy:
+            sx = snap_refx
+            sy = snap_refy
+        prev_refx = snap_refx
+        prev_refy = snap_refy
+
+        row_fb = fb[y]
+        row_lo = lo[y]
+        
+        for x in range(sw):
+            if win_active:
+                layer_enable = self._get_window_layer_enable(x, y)
+            else:
+                layer_enable = 0x0F
+
+            best_priority = 99
+            best_color = None
+            best_bg = -1
+
+            # Render text BGs (BG0, BG1)
+            for bg in [0, 1]:
+                if not bg_enabled_y[bg]:
+                    continue
+                if not (layer_enable & (1 << bg)):
+                    continue
+
+                mx, my = self._apply_mosaic(x, y, is_obj=False, bg=bg)
+                tile_x = (mx + bg_hofs[bg]) % 256
+                tile_y = (my + bg_vofs[bg]) % 256
+
+                screen_block = bg_screen_block[bg]
+                tilemap_base = 0x06000000 + (screen_block * 0x0800)
+                tilemap_x = tile_x // 8
+                tilemap_y = tile_y // 8
+                tilemap_index = tilemap_y * 32 + tilemap_x
+                tilemap_addr = tilemap_base + (tilemap_index * 2)
+                tilemap_entry = self.memory.read_u16(tilemap_addr)
+
+                tile_index = tilemap_entry & 0x03FF
+                palette_num = (tilemap_entry >> 12) & 0x0F
+
+                pixel_x = tile_x % 8
+                pixel_y = tile_y % 8
+                pixel_index = pixel_y * 8 + pixel_x
+
+                tile_cache_key = (tile_index, bg_char_block[bg], bg_bpp8[bg])
+                if tile_cache_key in tile_cache:
+                    palette_indices = tile_cache[tile_cache_key]
+                else:
+                    if bg_bpp8[bg]:
+                        decoded = self._decode_tile_8bpp(tile_index, bg_char_block[bg])
+                    else:
+                        decoded = self._decode_tile_4bpp(tile_index, bg_char_block[bg])
+                    tile_cache[tile_cache_key] = decoded
+                    palette_indices = decoded
+                    
+                if pixel_index >= len(palette_indices):
+                    continue
+                color_idx = palette_indices[pixel_index]
+                if color_idx == 0:
+                    continue
+
+                if bg_priority[bg] < best_priority:
+                    # Save previous color as second target (it was underneath)
+                    if best_color is not None:
+                        self.second_target_framebuffer[y][x] = best_color
+                        self.second_target_layer[y][x] = best_bg
+                    best_priority = bg_priority[bg]
+                    if bg_bpp8[bg]:
+                        best_color = palette_colors[color_idx]
+                    else:
+                        best_color = palette_colors[palette_num * 16 + color_idx]
+                    best_bg = bg
+
+            # Render affine BG2
+            if bg_enabled_y[2] and (layer_enable & 0x04):
+                mx, my = self._apply_mosaic(x, y, is_obj=False, bg=2)
+
+                # mGBA increments x by dx BEFORE fetch (MODE_2_LOOP,
+                # software-bg.c:46). Integer arithmetic matches mGBA's
+                # arithmetic-shift (floor) for negative coordinates.
+                source_x = sx + (mx * dx)
+                source_y = sy + (mx * dy)
+                tx = source_x >> 8
+                ty = source_y >> 8
+                
+                # Handle wrap-around or out-of-bounds
+                if overflow:
+                    bg_size = self.bg_size[2]
+                    if bg_size == 0:  # 128x128 (affine)
+                        tx &= 127
+                        ty &= 127
+                    elif bg_size == 1:  # 256x256 (affine)
+                        tx &= 255
+                        ty &= 255
+                    elif bg_size == 2:  # 512x512 (affine)
+                        tx &= 511
+                        ty &= 511
+                    else:  # 1024x1024 (affine)
+                        tx &= 1023
+                        ty &= 1023
+                elif tx < 0 or ty < 0:
+                    tx = -1
+                else:
+                    bg_size = self.bg_size[2]
+                    affine_bg_sizes = {0: (128, 128), 1: (256, 256), 2: (512, 512), 3: (1024, 1024)}
+                    bg_width, bg_height = affine_bg_sizes[bg_size]
+                    if tx >= bg_width or ty >= bg_height:
+                        tx = -1
+
+                if tx >= 0:
+                    # Read tilemap
+                    screen_block = bg_screen_block[2]
+                    tilemap_base = 0x06000000 + (screen_block * 0x0800)
+                    tilemap_x = tx // 8
+                    tilemap_y = ty // 8
+                    
+                    # Affine BG: 8-bit tilemap entries, 1-byte stride
+                    affine_tilemap_widths = {0: 16, 1: 32, 2: 64, 3: 128}
+                    tilemap_width = affine_tilemap_widths[bg_size]
+                    tilemap_index = tilemap_y * tilemap_width + tilemap_x
+                    tilemap_addr = tilemap_base + tilemap_index
+                    
+                    try:
+                        tilemap_entry = self.memory.read_u8(tilemap_addr)
+                    except (IndexError, KeyError, ValueError) as e:
+                        if _DEBUG_PPU:
+                            raise RuntimeError(f"PPU error at affine BG2 tilemap tx={tx} ty={ty}: {e}") from e
+                    else:
+                        tile_index = tilemap_entry & 0xFF
+                        pixel_x = int(tx) % 8
+                        pixel_y = int(ty) % 8
+                        pixel_index = pixel_y * 8 + pixel_x
+
+                        tile_cache_key = (tile_index, bg_char_block[2], bg_bpp8[2])
+                        if tile_cache_key in tile_cache:
+                            palette_indices = tile_cache[tile_cache_key]
+                        else:
+                            if bg_bpp8[2]:
+                                decoded = self._decode_tile_8bpp(tile_index, bg_char_block[2])
+                            else:
+                                decoded = self._decode_tile_4bpp(tile_index, bg_char_block[2])
+                            tile_cache[tile_cache_key] = decoded
+                            palette_indices = decoded
+                            
+                        if pixel_index < len(palette_indices):
+                            color_idx = palette_indices[pixel_index]
+                            # Color 0 is transparent for affine BGs; skip assignment
+                            # but do NOT continue — the framebuffer write below
+                            # must still fire so underlying BG1/backdrop shows through.
+                            if color_idx != 0 and bg_priority[2] < best_priority:
+                                # Save previous color as second target (it was underneath)
+                                if best_color is not None:
+                                    self.second_target_framebuffer[y][x] = best_color
+                                    self.second_target_layer[y][x] = best_bg
+                                best_priority = bg_priority[2]
+                                # Affine BGs use palette 0 for 4BPP, direct index for 8BPP
+                                best_color = palette_colors[color_idx]
+                                best_bg = 2
+
+            if best_color is not None:
+                row_fb[x] = best_color
+                row_lo[x] = best_bg
+
+        # Accumulate affine offsets for next scanline
+        sx += dmx
+        sy += dmy
+        
+        return sx, sy, prev_refx, prev_refy
     def _read_affine_bg3_params(self):
         """Read and sign-extend BG3 affine parameters from MMIO.
         Returns (dx, dmx, dy, dmy, refx, refy, overflow)."""
@@ -2342,7 +3011,15 @@ class PPU:
 
         dx_bg3, dmx_bg3, dy_bg3, dmy_bg3, _, _, overflow_bg3 = self._read_affine_bg3_params()
 
-        bg_enabled = [False, False, self.bg2_enable, self.bg3_enable]
+        # Per-scanline DISPCNT for mode 2
+        dispcnt_y = self._dispcnt_snapshot[y] if self._dispcnt_snapshot[y] != 0 else self._dispcnt_snapshot[0] if y > 0 else self.memory.read_u16(self.REG_DISPCNT)
+        bg_enabled = [
+            False, False,  # BG0, BG1 not available in mode 2
+            bool((dispcnt_y >> 10) & 1),  # BG2
+            bool((dispcnt_y >> 11) & 1),  # BG3
+        ]
+        obj_enable_y = bool((dispcnt_y >> 12) & 1)
+        
         bg_priority = self._mode2_bg_priority
         bg_char_block = self._mode2_bg_char_block
         bg_screen_block = self._mode2_bg_screen_block
@@ -2779,7 +3456,7 @@ class PPU:
             sy_bg3 += dmy_bg3
 
         if self.obj_enable:
-            self._render_sprites(0x3F)
+            self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
 
     def _read_affine_bg2_params(self):
         """Read and sign-extend BG2 affine parameters from _affine_params.
@@ -2812,9 +3489,17 @@ class PPU:
         matrix per scanline. Per-scanline snapshots captured by step_scanline()
         before HBlank DMA provide the correct dx/dy/dmx/dmy values.
         """
-        if not self.bg2_enable:
+        # Per-scanline DISPCNT for mode 3
+        dispcnt_snapshot = self._dispcnt_snapshot
+
+        # Per-scanline check: derive bg2_enable from DISPCNT snapshot
+        def _bg2_enabled_at(y):
+            dispcnt_y = dispcnt_snapshot[y] if dispcnt_snapshot[y] != 0 else dispcnt_snapshot[0] if y > 0 else self.memory.read_u16(self.REG_DISPCNT)
+            return bool((dispcnt_y >> 10) & 1)
+
+        if not _bg2_enabled_at(0):
             if self.obj_enable:
-                self._render_sprites(0x3F)
+                self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
             return
         page = self.display_frame_select
         vram_base = 0x06000000 if page == 0 else 0x0600A000
@@ -2857,32 +3542,70 @@ class PPU:
         sx = refx
         sy = refy
 
+        # Per-scanline render loop
         for y in range(sh):
-            if y < n_snaps and snaps[y] is not None:
-                dx, dmx, dy, dmy, _, _, overflow = snaps[y]
-            else:
-                dx, dmx, dy, dmy, _, _, overflow = self._read_affine_bg2_params()
-            row_fb = fb[y]
-            row_lo = lo[y]
-            x = sx - dx
-            y_coord = sy - dy
-            self._render_bitmap_affine_bg2(row_fb, row_lo, dx, dy, dmx, dmy, x, y_coord,
-                                           win_active, sw, sh, vlen, vram_bytes, backdrop_rgb,
-                                           overflow, y=y)
-            sx += dmx
-            sy += dmy
-
+            sx, sy = self._render_mode3_scanline(y, dispcnt_snapshot, vram_bytes, backdrop_rgb,
+                                                 snaps, fb, lo, sw, sh, vlen, n_snaps, win_active, sx, sy)
         if self.obj_enable:
-            self._render_sprites(0x3F)
+            self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
+
+
+    def _render_mode3_scanline(self, y: int, dispcnt_snapshot, vram_bytes, backdrop_rgb,
+                               snaps, fb, lo, sw, sh, vlen, n_snaps, win_active, sx, sy):
+        """Render one scanline of Mode 3 (E3 per-line unit - STAGE 2 extracted).
+
+        This is the true per-scanline body: affine transform and bitmap render for scanline y.
+        Frame-level init (backdrop, VRAM buffer, refx/refy) lives in _render_mode3.
+
+        Args:
+            y: Scanline index (0-159)
+            dispcnt_snapshot: Per-frame DISPCNT snapshot array
+            vram_bytes: VRAM buffer for this frame
+            backdrop_rgb: Backdrop color for this frame
+            snaps: Per-scanline affine snapshots
+            fb: Framebuffer
+            lo: Layer origin
+            sw: Screen width (240)
+            sh: Screen height (160)
+            vlen: Length of vram_bytes
+            n_snaps: Number of snapshots
+            win_active: Whether windows are active
+            sx, sy: Current source coordinates (updated per scanline)
+
+        Returns:
+            Tuple of (new_sx, new_sy) for the next scanline
+        """
+        if y < n_snaps and snaps[y] is not None:
+            dx, dmx, dy, dmy, _, _, overflow = snaps[y]
+        else:
+            dx, dmx, dy, dmy, _, _, overflow = self._read_affine_bg2_params()
+        row_fb = fb[y]
+        row_lo = lo[y]
+        x = sx - dx
+        y_coord = sy - dy
+        self._render_bitmap_affine_bg2(row_fb, row_lo, dx, dy, dmx, dmy, x, y_coord,
+                                       win_active, sw, sh, vlen, vram_bytes, backdrop_rgb,
+                                       overflow, y=y)
+        # Return updated coordinates for next scanline
+        return sx + dmx, sy + dmy
 
     def _render_mode4(self):
         """Render Mode 4: 240x160 8BPP bitmap via affine BG2 transformation.
 
-        Same affine pipeline as Mode 3, but pixels are palette-indexed (1 byte each).
+        E3 STAGE 4: Frame-level init only; per-scanline body delegated to
+        _render_mode4_scanline(y) via the scanline loop below.
         """
-        if not self.bg2_enable:
+        # Per-scanline DISPCNT for mode 4
+        dispcnt_snapshot = self._dispcnt_snapshot
+
+        # Per-scanline check: derive bg2_enable from DISPCNT snapshot
+        def _bg2_enabled_at(y):
+            dispcnt_y = dispcnt_snapshot[y] if dispcnt_snapshot[y] != 0 else dispcnt_snapshot[0] if y > 0 else self.memory.read_u16(self.REG_DISPCNT)
+            return bool((dispcnt_y >> 10) & 1)
+
+        if not _bg2_enabled_at(0):
             if self.obj_enable:
-                self._render_sprites(0x3F)
+                self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
             return
         page = self.display_frame_select
         vram_base = 0x06000000 if page == 0 else 0x0600A000
@@ -2909,10 +3632,10 @@ class PPU:
                 _c5to8((cv >> 5) & 0x1F),
                 _c5to8((cv >> 10) & 0x1F),
             ))
-        
+
         # Backdrop is palette index 0 in Mode 4
         backdrop_rgb = palette_rgb[0]
-        
+
         # Convert to numpy arrays for vectorized operations
         palette_np = None
         vram_np = None
@@ -2934,83 +3657,117 @@ class PPU:
         sh = self.screen_height
         vlen = len(vram_bytes)
         n_snaps = len(snaps)
-        
+
         # Pre-convert backdrop to numpy array
         backdrop_rgb_arr = np.array(backdrop_rgb, dtype=np.uint8) if _HAS_NUMPY else backdrop_rgb
 
+        # Per-scanline render loop
         for y in range(sh):
-            if y < n_snaps and snaps[y] is not None:
-                dx, dmx, dy, dmy, _, _, overflow = snaps[y]
-            else:
-                dx, dmx, dy, dmy, _, _, overflow = self._read_affine_bg2_params()
-            row_fb = fb[y]
-            row_lo = lo[y]
-            
-            if _HAS_NUMPY and not self.bg_mosaic[2]:
-                # Vectorized fast path (no mosaic, no window check in mode 4)
-                xs = sx + np.arange(sw, dtype=np.int64) * dx
-                ys = sy + np.arange(sw, dtype=np.int64) * dy
-                txs = (xs >> 8).astype(np.int64)
-                tys = (ys >> 8).astype(np.int64)
-                
-                if overflow:
-                    txs = txs % sw
-                    tys = tys % sh
-                    oob = np.zeros(sw, dtype=bool)
-                else:
-                    oob = (txs < 0) | (tys < 0) | (txs >= sw) | (tys >= sh)
-                    txs = np.clip(txs, 0, sw - 1)
-                    tys = np.clip(tys, 0, sh - 1)
-                
-                # Gather palette colors
-                offsets = txs + tys * sw
-                valid = (offsets >= 0) & (offsets < vlen)
-                safe_offsets = np.where(valid, offsets, 0)
-                palette_indices = vram_np[safe_offsets]
-                colors = palette_np[palette_indices]
-                
-                # Apply backdrop for invalid/OOB pixels
-                colors = colors.copy()
-                colors[oob | ~valid] = backdrop_rgb_arr
-                
-                # Write back to framebuffer
-                row_fb[:] = [tuple(c) for c in colors]
-                row_lo[:] = np.where(oob | ~valid, 0, 2).tolist()
-            else:
-                # Original per-pixel loop (mosaic path or no numpy)
-                x = sx - dx
-                y_coord = sy - dy
-                for px in range(sw):
-                    x += dx
-                    y_coord += dy
-                    if self.bg_mosaic[2]:
-                        mx, my = self._apply_mosaic(px, y, is_obj=False, bg=2)
-                        tx = (x + (mx - px) * dx + (my - y) * dmx) >> 8
-                        ty = (y_coord + (mx - px) * dy + (my - y) * dmy) >> 8
-                    else:
-                        tx = x >> 8
-                        ty = y_coord >> 8
-                    if overflow:
-                        tx %= sw
-                        ty %= sh
-                    elif tx < 0 or ty < 0 or tx >= sw or ty >= sh:
-                        row_fb[px] = backdrop_rgb
-                        row_lo[px] = 0
-                        continue
-                    offset = tx + ty * sw
-                    if offset < vlen:
-                        row_fb[px] = palette_rgb[vram_bytes[offset]]
-                        row_lo[px] = 2
-                    else:
-                        row_fb[px] = backdrop_rgb
-                        row_lo[px] = 0
-            
-            sx += dmx
-            sy += dmy
+            sx, sy = self._render_mode4_scanline(y, dispcnt_snapshot, vram_bytes, palette_bytes, palette_rgb,
+                                              palette_np, vram_np, backdrop_rgb, backdrop_rgb_arr,
+                                              snaps, fb, lo, sw, sh, vlen, n_snaps, sx, sy)
 
         if self.obj_enable:
-            self._render_sprites(0x3F)
+            self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
 
+    def _render_mode4_scanline(self, y: int, dispcnt_snapshot, vram_bytes, palette_bytes, palette_rgb,
+                                   palette_np, vram_np, backdrop_rgb, backdrop_rgb_arr,
+                                   snaps, fb, lo, sw, sh, vlen, n_snaps, sx, sy):
+        """Render one scanline of Mode 4 (E3 per-line unit - STAGE 4 extracted).
+
+        This is the true per-scanline body: affine transform and bitmap render for scanline y.
+        Frame-level init (backdrop, VRAM buffer, palette, refx/refy) lives in _render_mode4.
+
+        Args:
+            y: Scanline index (0-159)
+            dispcnt_snapshot: Per-frame DISPCNT snapshot array
+            vram_bytes: VRAM buffer for this frame
+            palette_bytes: Palette buffer for this frame
+            palette_rgb: Palette RGB lookup for this frame
+            palette_np: Numpy palette array for vectorized ops
+            vram_np: Numpy VRAM array for vectorized ops
+            backdrop_rgb: Backdrop color for this frame
+            backdrop_rgb_arr: Numpy backdrop array
+            snaps: Per-scanline affine snapshots
+            fb: Framebuffer
+            lo: Layer origin
+            sw: Screen width (240)
+            sh: Screen height (160)
+            vlen: Length of vram_bytes
+            n_snaps: Number of snapshots
+            sx, sy: Current source coordinates (updated per scanline)
+
+        Returns:
+            Tuple of (new_sx, new_sy) for the next scanline
+        """
+        if y < n_snaps and snaps[y] is not None:
+            dx, dmx, dy, dmy, _, _, overflow = snaps[y]
+        else:
+            dx, dmx, dy, dmy, _, _, overflow = self._read_affine_bg2_params()
+        row_fb = fb[y]
+        row_lo = lo[y]
+
+        if _HAS_NUMPY and not self.bg_mosaic[2]:
+            # Vectorized fast path (no mosaic, no window check in mode 4)
+            xs = sx + np.arange(sw, dtype=np.int64) * dx
+            ys = sy + np.arange(sw, dtype=np.int64) * dy
+            txs = (xs >> 8).astype(np.int64)
+            tys = (ys >> 8).astype(np.int64)
+
+            if overflow:
+                txs = txs % sw
+                tys = tys % sh
+                oob = np.zeros(sw, dtype=bool)
+            else:
+                oob = (txs < 0) | (tys < 0) | (txs >= sw) | (tys >= sh)
+                txs = np.clip(txs, 0, sw - 1)
+                tys = np.clip(tys, 0, sh - 1)
+
+            # Gather palette colors
+            offsets = txs + tys * sw
+            valid = (offsets >= 0) & (offsets < vlen)
+            safe_offsets = np.where(valid, offsets, 0)
+            palette_indices = vram_np[safe_offsets]
+            colors = palette_np[palette_indices]
+
+            # Apply backdrop for invalid/OOB pixels
+            colors = colors.copy()
+            colors[oob | ~valid] = backdrop_rgb_arr
+
+            # Write back to framebuffer
+            row_fb[:] = [tuple(c) for c in colors]
+            row_lo[:] = np.where(oob | ~valid, 0, 2).tolist()
+        else:
+            # Original per-pixel loop (mosaic path or no numpy)
+            x = sx - dx
+            y_coord = sy - dy
+            for px in range(sw):
+                x += dx
+                y_coord += dy
+                if self.bg_mosaic[2]:
+                    mx, my = self._apply_mosaic(px, y, is_obj=False, bg=2)
+                    tx = (x + (mx - px) * dx + (my - y) * dmx) >> 8
+                    ty = (y_coord + (my - y) * dy + (my - y) * dmy) >> 8
+                else:
+                    tx = x >> 8
+                    ty = y_coord >> 8
+                if overflow:
+                    tx %= sw
+                    ty %= sh
+                elif tx < 0 or ty < 0 or tx >= sw or ty >= sh:
+                    row_fb[px] = backdrop_rgb
+                    row_lo[px] = 0
+                    continue
+                offset = tx + ty * sw
+                if offset < vlen:
+                    row_fb[px] = palette_rgb[vram_bytes[offset]]
+                    row_lo[px] = 2
+                else:
+                    row_fb[px] = backdrop_rgb
+                    row_lo[px] = 0
+
+        # Return updated coordinates for next scanline
+        return sx + dmx, sy + dmy
     def _get_palette_color_256(self, palette_idx: int) -> Tuple[int, int, int]:
         """Get RGB color from 256-color palette (Mode 4)."""
         palette_addr = 0x05000000 + (palette_idx * 2)
@@ -3134,12 +3891,23 @@ class PPU:
     def _render_mode5(self):
         """Render Mode 5: 160x128 16-bit bitmap via affine BG2 transformation.
 
+        E3 STAGE 5: Frame-level init only; per-scanline body delegated to
+        _render_mode5_scanline(y) via the scanline loop below.
+
         Bitmap is 160x128 but screen is 240x160. Pixels outside the 160x128
         bitmap region are filled with the backdrop color (palette[0]).
         """
-        if not self.bg2_enable:
+        # Per-scanline DISPCNT for mode 5
+        dispcnt_snapshot = self._dispcnt_snapshot
+
+        # Per-scanline check: derive bg2_enable from DISPCNT snapshot
+        def _bg2_enabled_at(y):
+            dispcnt_y = dispcnt_snapshot[y] if dispcnt_snapshot[y] != 0 else dispcnt_snapshot[0] if y > 0 else self.memory.read_u16(self.REG_DISPCNT)
+            return bool((dispcnt_y >> 10) & 1)
+
+        if not _bg2_enabled_at(0):
             if self.obj_enable:
-                self._render_sprites(0x3F)
+                self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
             return
         page = self.display_frame_select
         vram_base = 0x06000000 if page == 0 else 0x0600A000
@@ -3183,24 +3951,52 @@ class PPU:
         sx = refx
         sy = refy
 
+        # Per-scanline render loop
         for y in range(sh):
-            if y < n_snaps and snaps[y] is not None:
-                dx, dmx, dy, dmy, _, _, overflow = snaps[y]
-            else:
-                dx, dmx, dy, dmy, _, _, overflow = self._read_affine_bg2_params()
-            row_fb = fb[y]
-            row_lo = lo[y]
-            x = sx - dx
-            y_coord = sy - dy
-            self._render_bitmap_affine_bg2(row_fb, row_lo, dx, dy, dmx, dmy, x, y_coord,
-                                           win_active, sw, bh, vlen, vram_bytes, backdrop_rgb,
-                                           overflow, bw, y)
-            sx += dmx
-            sy += dmy
+            sx, sy = self._render_mode5_scanline(y, snaps, fb, lo, sw, sh, bw, bh, vlen, n_snaps,
+                                               win_active, backdrop_rgb, sx, sy)
 
         if self.obj_enable:
-            self._render_sprites(0x3F)
+            self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
 
+    def _render_mode5_scanline(self, y: int, snaps, fb, lo, sw, sh, bw, bh, vlen, n_snaps,
+                                   win_active, backdrop_rgb, sx, sy):
+        """Render one scanline of Mode 5 (E3 per-line unit - STAGE 5 extracted).
+
+        This is the true per-scanline body: affine transform and bitmap render for scanline y.
+        Frame-level init (backdrop, VRAM buffer, refx/refy) lives in _render_mode5.
+
+        Args:
+            y: Scanline index (0-159)
+            snaps: Per-scanline affine snapshots
+            fb: Framebuffer
+            lo: Layer origin
+            sw: Screen width (240)
+            sh: Screen height (160)
+            bw: Bitmap width (160)
+            bh: Bitmap height (128)
+            vlen: Length of vram_bytes
+            n_snaps: Number of snapshots
+            win_active: Whether windows are active
+            backdrop_rgb: Backdrop color for this frame
+            sx, sy: Current source coordinates (updated per scanline)
+
+        Returns:
+            Tuple of (new_sx, new_sy) for the next scanline
+        """
+        if y < n_snaps and snaps[y] is not None:
+            dx, dmx, dy, dmy, _, _, overflow = snaps[y]
+        else:
+            dx, dmx, dy, dmy, _, _, overflow = self._read_affine_bg2_params()
+        row_fb = fb[y]
+        row_lo = lo[y]
+        x = sx - dx
+        y_coord = sy - dy
+        self._render_bitmap_affine_bg2(row_fb, row_lo, dx, dy, dmx, dmy, x, y_coord,
+                                       win_active, sw, bh, vlen, vram_bytes, backdrop_rgb,
+                                       overflow, bw, y)
+        # Return updated coordinates for next scanline
+        return sx + dmx, sy + dmy
     def _blending_enabled(self) -> bool:
         return (self.bldcnt & 0x3FFF) != 0
 

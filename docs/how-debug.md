@@ -649,6 +649,21 @@ Before editing shared PPU/runtime code, one probe must assert the precondition r
 
 *Example*: the 4BPP/8BPP fix was applied to four sites before probing BG2CNT — the ROM had 0x168E (8BPP), so the fix was a no-op for it; the blend-guard fix was inert until a re-measurement caught the gating bit.
 
+### 6. Trace/capture artifacts
+
+Two instrument-level traps that read like real findings:
+
+- **PC-trace block-merge folds**: merged-block traces log only the first PC of each block, so a function whose entry folds into a merged block shows **zero hits** and reads as "never executes". Confirm execution with counters or disassembly, never by histogram absence alone.
+- **Capture-anchor confounds**: two captures of the "same" nominal state (frame 60) can land on different frames if the capture scripts anchor differently. When two captures disagree, suspect the anchor before the machine — anchor both sides identically and state the frame indexing.
+- **Canary-vs-sweep ledger distinction**: a canary claim ("X passes at N%") and a recorded sweep value are different ledgers. Reconcile against the sweep JSON before writing any "expected" number into a brief — a canary that never survived a sweep is not a record.
+
+*Example*: the dispcnt-latch arc (F600, retro 8.21) — the HBlank handler "never executed" (block-merge fold; it ran ~91×), "mGBA is alive" (two capture scripts, two anchors; a five-frame md5 control proved both machines static), and a "0.33 record" that existed only as a canary while every sweep held 6.22.
+
+### 7. Banked-claim re-verification
+
+A banked WORKPLAN claim contradicted by fresh measurement is dropped — re-measure before building on a banked premise. Banked text is evidence of what a probe saw once, not ground truth.
+
+*Example*: the F672 arc fell three banked claims this way (a nonexistent 197× BGCNT write count, VCOUNT literals scanned at the wrong addresses, a "PC=0/CPSR=0x00 at f31" that didn't reproduce), and the arc resolved only after each was re-measured.
 ### Use the existing tools first
 
 Before writing custom probes, use the built-in mechanisms:
