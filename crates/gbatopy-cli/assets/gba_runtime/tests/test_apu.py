@@ -289,7 +289,7 @@ def test_noise_channel_envelope():
 
 
 def test_fifo_write_read_reset():
-    """FIFO: write, read, and reset operations."""
+    """FIFO: write, read, and reset operations (the F732 word-queue semantics: the queue holds 32-bit WORDS, the empty read returns the word-silence 0x80808080 — one 0x80 byte per channel)."""
     fifo = FIFO()
     
     # Write bytes
@@ -302,8 +302,8 @@ def test_fifo_write_read_reset():
     assert fifo.read() == 0x7F, f"Second read should be 0x7F, got 0x{fifo.read():02X}"
     assert fifo.read() == 0x00, f"Third read should be 0x00, got 0x{fifo.read():02X}"
     
-    # Empty FIFO returns silence (128)
-    assert fifo.read() == 128, f"Empty FIFO should return 128, got {fifo.read()}"
+    # Empty FIFO returns the word-silence (0x80808080: one 0x80 byte per channel)
+    assert fifo.read() == 0x80808080, f"Empty FIFO should return the word-silence 0x80808080, got 0x{fifo.read():08X}"
     
     print("✓ test_fifo_write_read_reset passed")
 

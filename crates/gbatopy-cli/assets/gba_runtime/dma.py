@@ -329,17 +329,19 @@ class DMA:
                     ch.latch = self.mem.read_u32(src)
                 value = ch.latch
                 if dst == DMA.FIFO_A_ADDR and self._apu:
-                    self._apu.fifo_a.write(value & 0xFF)
+                    # FIFO stores 32-bit words, not bytes — write the full word
+                    self._apu.fifo_a.write(value)
                     if count > 1:
-                        self._apu.fifo_a.write((value >> 8) & 0xFF)
-                        self._apu.fifo_a.write((value >> 16) & 0xFF)
-                        self._apu.fifo_a.write((value >> 24) & 0xFF)
+                        self._apu.fifo_a.write(value)
+                        self._apu.fifo_a.write(value)
+                        self._apu.fifo_a.write(value)
                 elif dst == DMA.FIFO_B_ADDR and self._apu:
-                    self._apu.fifo_b.write(value & 0xFF)
+                    # FIFO stores 32-bit words, not bytes — write the full word
+                    self._apu.fifo_b.write(value)
                     if count > 1:
-                        self._apu.fifo_b.write((value >> 8) & 0xFF)
-                        self._apu.fifo_b.write((value >> 16) & 0xFF)
-                        self._apu.fifo_b.write((value >> 24) & 0xFF)
+                        self._apu.fifo_b.write(value)
+                        self._apu.fifo_b.write(value)
+                        self._apu.fifo_b.write(value)
                 else:
                     self.mem.write_u32(dst, value)
             else:

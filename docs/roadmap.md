@@ -11,7 +11,7 @@
 
 GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files playable with pygame. NOT an emulator — the output is human-readable Python source code that can be read, modified, and extended.
 
-**Test suite:** 850 Python tests PASS (2 skipped) · 535 Rust tests PASS · L3 Visual: 82 PASS / 9 MARGINAL / 0 FAIL / 0 INCONCLUSIVE (run_20261203_113828; the F677d BitUnPack record).
+**Test suite:** 850 Python tests PASS (2 skipped) · 535 Rust tests PASS · L3 Visual: 84 PASS / 7 MARGINAL / 0 FAIL / 0 INCONCLUSIVE (run_20261211_130326).
 
 ---
 
@@ -26,7 +26,7 @@ GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files 
   ARM and 30/51 Thumb.
 - Python generation produces syntactically valid output for all 91 ROMs
 - Memory map implemented (ROM, EWRAM, IWRAM, MMIO, VRAM, Palette, OAM) with mirrors
-- Basic block merging — the widely-quoted "52-80% code size reduction" is an un-reproduced estimate. Measure it per ROM with `target/release/gbatopy-cli pipeline --rom <rom> --output /tmp/<rom>.py` and compare the emitted function count against the raw disassembly (`scripts/verify/coverage_tracker.py` reports total instructions and functions).
+- Basic block merging — the widely-quoted "52-80% code size reduction" is an un-reproduced estimate. Measure it per ROM with `target/release/gbatopy-cli pipeline --rom <rom> --output /tmp/<rom>.py` (run from build directory) and compare the emitted function count against the raw disassembly (`scripts/verify/coverage_tracker.py` reports total instructions and functions).
 
 ### ✅ Wave 2: CPU Core - COMPLETE
 - ARM7TDMI core implemented (849 lines in arm7tdmi.py + 706 lines in cpu.py)
@@ -56,7 +56,7 @@ GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files 
 - **Mode 2 (affine)**: See [`test-roms.md#mode2gba`](reference/test-roms.md#mode2gba) for current status
 - **Mode 3 (16-bit bitmap)**: Verified on stripes, mode3, bgx (all 0.0% diff)
 - **Mode 4 (8BPP bitmap)**: Verified on mode4 (0.0% diff)
-- **Mode 1 (affine)**: FUNCTIONAL but visually UNVERIFIED (no Mode 1 test ROM exists locally); F252 added 5 unit tests, all PASS.
+- **Mode 1 (affine)**: FUNCTIONAL but visually UNVERIFIED (no Mode 1 test ROM exists locally); F252 added 5 unit tests, all PASS. (See F730: Mode 1 visual verification env-blocked, needs a Mode 1 test ROM).
 - **Mode 5**: Implemented, unit tested (test_ppu_rendering.py — test_mode5_renders_small_bitmap)
 - **Per-scanline affine parameter snapshots**: Implemented for Mode 3/4/5 (2026-07-27)
 - **Window layers (WIN0/WIN1/OBJWIN)**: IMPLEMENTED and verified (window_midframe passes)
@@ -129,7 +129,7 @@ GBAtoPy is a **transpiler** that converts GBA ROMs into standalone Python files 
 - **ScreenshotGolden tests**: WIRED — 91 f60 goldens in `test-reports/goldens/` (glob-driven), compared via `scripts/verify/regress_all.sh` (full regression) and `ScreenshotGoldenVerifier` (Rust). Golden path: `test-reports/goldens/{rom}_f60.png`. 31 additional agb_* ROMs configured in test-roms-config.toml (allowlist-gated, pending devkitARM).
 - **Manual golden matches**: PASS means <=5% of pixels differ; 5-30% is MARGINAL, not certified. Run `python3 scripts/run_tests.py --level 3 --parallel 4 --strict` for the current counts — a hard-coded count here goes stale in one sweep.
 - **ScreenshotMgba tests**: 91 ROMs configured (all ROMs — V1 milestone complete, all Smoke ROMs promoted)
-- **Golden coverage gap**: 12 ROMs use ScreenshotMgba test type with matching golden files — 0 gap. 79 ROMs use other test types (PassFailScreen, EwramDump, Smoke) and have no ScreenshotMgba golden coverage.
+- **Golden coverage**: closed by the V1 promotion — all 91 ROMs run ScreenshotMgba with goldens at `test-reports/goldens/` (158 unique golden names incl. legacy forms); the 83/8 L3 record is the pixel-diff over the full fleet.
 - Verifier types in config: Smoke, ScreenshotGolden, EWRAM, Assertion, Performance, Coverage
 - Smoke + ScreenshotGolden verifiers exercised
 - Parallel execution (4 workers)
@@ -198,7 +198,7 @@ SKIP: 0
 - Zero ROMs skipped — zero-skip policy in effect. All 91 ROMs verified at L3.
 
 ### Implemented — Not Hardware-Verified
-- **PPU Mode 1 (affine)**: Verified (F252 added 5 unit tests, all PASS)
+- **PPU Mode 1 (affine)**: FUNCTIONAL but visually UNVERIFIED (F252 added 5 unit tests, all PASS — no Mode 1 ROM exists locally)
 - **PPU Mode 5**: Implemented, unit tested (test_ppu_rendering.py)
 - **Windows/Alpha Blending/Mosaic**: IMPLEMENTED (window_midframe verified; sprite-hmosaic MARGINAL 10.99%)
 - **Sprite rendering**: Implemented; sprite-hmosaic MARGINAL 10.99%, proposal_proposal-demo MARGINAL 7.94% (phase-class band shift, F501)
@@ -242,7 +242,7 @@ python3 scripts/run_tests.py --level 3 --rom stripes
 6. ~~**C16: MMIO strict width/mask audit**~~ — ✅ DONE: 3 bugs fixed (DMA read high-byte, write_u8 full MMIO dispatch, timer read high-byte); runtime suite green, line_timing canary PASS
 7. ~~**F54: blindjump codegen correctness**~~ — ✅ FIXED: Thumb format-7 selector bits 11-9 (was bit 12 + bits 11-10); DISPSTAT read uses MMIO buffer. PASS at 9.39% diff. Size tracked as F64.
 8. ~~**Generate goldens for 2 NEW ROMs** (gbarcade, bpcore_BPCoreEngine)~~ — ✅ DONE: Both ROMs have goldens and pass visual verification
-9. ~~**numba JIT (future work)**~~ — ✅ NOT NEEDED: 209.3 FPS achieved (42× from initial 4.9 FPS) via timer O(1) early-exit, memory read double-mapping fix, instruction dispatch caching, and page-table memory dispatch. Performance target of 60 FPS exceeded by 3.5× without JIT. numba remains available behind `--jit` flag if future ROMs need even higher throughput.
+9. ~~**numba JIT (future work)**~~ — ✅ NOT NEEDED: Performance target of 60 FPS exceeded without JIT (see perf_canary.sh for bounded measurement). The 209.3 FPS headline was historical; current performance is verified via frame 10/60 canary tests. numba remains available behind `--jit` flag if future ROMs need even higher throughput.
 10. **F14: N/S-cycle memory access timing — PERMANENTLY DEFERRED (KILL)** — Oracle analysis (92% confidence) found that adding cycle-accurate memory timing violates all 5 runtime invariants. Zero failing ROMs require cycle-accurate timing. Full analysis in `WORKPLAN.md`.
 11. **F40: Link cable transfer — DEFERRED** — No ROM in the test suite exercises real link-cable data transfer. The runtime implements SIO registers (`serial.py`) for read/write compatibility, but no actual link-cable peer-to-peer transfer logic exists.
 

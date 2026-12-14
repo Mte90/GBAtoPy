@@ -1,7 +1,18 @@
 
-    def _deliver_irq():
+    # SCENARIO DETECTION (F707 v2): the _irq_origin flag distinguishes halt-wake from SWI-return
+    # Set to 'halt_wake' when the wake-poll dispatches the handler; keep None for SWI-return
+    global _irq_origin
+    _irq_origin = None
+    
+    def _deliver_irq(origin=None):
+        global _irq_origin
         nonlocal _irq_return_pc, _pending_irq_bits, _irq_saved_r0, _irq_saved_r1, _irq_saved_r2, _irq_saved_r3, _irq_saved_r12
         global _cpu_halted, _hold_state, _halt_reason, _swi_lr, _swi_caller_pc
+        # SCENARIO DETECTION (F707 v2): the origin flag distinguishes halt-wake from SWI-return
+        if origin is not None:
+            _irq_origin = origin
+        else:
+            _irq_origin = None
         _irq = getattr(memory, '_interrupts', None)
         if _irq is None:
             return
@@ -12,6 +23,14 @@
             if _halt_reason == "vblank":
                 ime_live = (memory.io[0x208] | (memory.io[0x209] << 8)) & 0x0001
                 if (_irq.if_reg & (1 << 0)) and (_irq.ie_reg & (1 << 0)) and ime_live:
+                    _cpu_halted = False
+                    _halt_reason = None
+                    if '_interp_cpu' in globals() and _interp_cpu is not None:
+                        _interp_cpu._halted = False
+                        _interp_cpu._halt_reason = None
+            elif _halt_reason == "hblank":
+                ime_live = (memory.io[0x208] | (memory.io[0x209] << 8)) & 0x0001
+                if (_irq.if_reg & (1 << 1)) and (_irq.ie_reg & (1 << 1)) and ime_live:
                     _cpu_halted = False
                     _halt_reason = None
                     if '_interp_cpu' in globals() and _interp_cpu is not None:
@@ -65,7 +84,10 @@
         # Do NOT return early if CPU was just woken up - continue to deliver the IRQ
         # THE RESUME PATH fires at the stub re-hold drain (PC == _irq_return_pc), NOT at gate wake.
         # _just_woke_from_hold signals that we're at gate wake and should skip the resume path.
-        if _irq_return_pc is not None and not _just_woke_from_hold:
+        # SCENARIO DETECTION (F707 v2): halt-wake-origin resumes validate against the HALT-SITE
+        # PC (or skip the PC validation — the halt-wake resumes where it stopped, by construction);
+        # SWI-return keeps its existing convention (PC at SWI+4).
+        if _irq_return_pc is not None and not _just_woke_from_hold and _irq_origin != 'halt_wake':
             _bx_lr_return = (registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFF) or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFC) or registers[15] == ((_irq_return_pc + 2) & 0xFFFFFFFF))
             if registers[15] != _irq_return_pc and not _bx_lr_return:
                 return
@@ -107,6 +129,12 @@
                     # Non-VBlank IRQ delivered (e.g., HBlank). Re-hold.
                     _hold_state = 'waiting'
                     _in_hold_sequence = True  # Still in VBlankIntrWait sequence
+                    # F707: Update _halt_reason to the re-hold IRQ (not the original halt reason)
+                    # so the release condition checks the CORRECT pending IRQ.
+                    _pending_hblank = _pending_irq_bits & (1 << 1)
+                    _pending_vblank = _pending_irq_bits & (1 << 0)
+                    if _pending_hblank and not _pending_vblank:
+                        _halt_reason = "hblank"
                 # else: VBlank delivered, end VBlankIntrWait sequence (already set at line 41)
             elif _bx_lr_return:
                 registers[15] = _resume_pc
@@ -160,3 +188,5 @@
         cpsr['t'] = 1 if (_handler & 1) else 0
         if _interp_cpu is not None:
             _interp_cpu.thumb_mode = bool(cpsr['t'])
+        # SCENARIO DETECTION (F707 v2): reset the origin flag after dispatch
+        _irq_origin = None

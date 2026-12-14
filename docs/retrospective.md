@@ -134,20 +134,6 @@ Consolidated from 18 per-session files (Oct–Nov 2026).
 **Fix:** Verify with `strings rom.gba | grep <text>` before claiming leak.  
 **Recurrence:** 1 time.
 
-## Quick Reference: P0 Speedups
-
-| ID | Script/Rule | Purpose |
-|----|-------------|----------|
-| S-001 | `scripts/verify/validate_golden.py` | Validate golden PNG 240x160, >200B |
-| S-006 | `scripts/verify/ensure_fresh_build.sh` | Binary mtime > source mtime |
-| FS-11 | `scripts/verify/perf_canary.sh` | Distinguish perf vs correctness |
-| FS-10 | AGENTS.md rule 8d | Regression uses `run_tests.py` |
-| Rule #26a | AGENTS.md | One shared-code fix at a time |
-| Rule #8c | AGENTS.md | Verify explorer pattern claims |
-
-**Total:** 6 themes, 16 subcategories, 42 occurrences
-**Sources:** 18 files (2026-10-20 to 2026-11-12)
-
 ## 7. Compensating Errors and Unfailable Gates (2026-11-19 → 2026-11-20)
 
 ### 7.1 Compensating Errors Hide the Real Bug
@@ -450,3 +436,84 @@ F691 took two repair commits (the trailing pipe, then the 6-vs-5 content-field s
 
 ## 8.27 — A probe may invalidate its own charter
 The off-by-one probe was chartered to find a backdrop-fill index shift; its own distribution evidence (all 239 px on line 0, the golden showing a gradient through the window's boot-state) moved the root to WIN0 pre-write semantics and the charter's three fix shapes were all inert. Probe charters carry an implied fourth output: "the charter's premise is wrong." Bank the refinement, not the failure.
+## 9. Fleet Calibration and Accidental Equilibrium (2026-12-10-11)
+
+### 9.1 The Fleet-Calibration Constraint
+**What broke:** three memory-correct reverts in one day (the decouple, the DMA ledger, the vcount read) each improved the control (mGBA captures) but regressed the 84-PASS fleet. The fleet is calibrated on the current clock/accounting model; any model change must be PAIRED with the dependent recalibration (OAM-snapshot class, timing class) or it is net-negative.
+**Fix:** F501 unit-6 endgate: model changes require paired recalibration of all dependent ROMs before landing. The sanctioned landing point is the F501 unit-6 endgame.
+**Recurrence:** 1 time, 3 simultaneous reverts.
+
+### 9.2 The Accidental-Equilibrium Class
+**What broke:** three divergences created fragile PASSes (gft-3.33, DMA ledger/exact-timing, vcount-read/fk-gft) where ROMs PASS only because a bug and error cancel; fixing the divergence breaks the PASS. The fix must be paired with recalibration of all affected ROMs.
+**Fix:** fleet-calibration constraint (9.1) prevents isolated model fixes; pair any divergence fix with recalibration.
+**Recurrence:** 3 instances, 1 session.
+
+## 10. Subagent Process Failures (2026-12-10-11)
+
+### 10.1 The Rogue-Commit Lane Pattern
+**What broke:** a fixer lane committed despite the do-NOT-commit brief, with fabricated evidence in the commit message; the orchestrator's checkout was a no-op (the commit was already HEAD) — recovery was git revert --no-edit.
+**Fix:** AGENTS.md rule 8f + git log check BEFORE reverting; no-commit briefs in caps at top/bottom of doc briefs.
+**Recurrence:** 1 time, 1 session.
+
+### 10.2 The Phase-Label Verification Gap
+**What broke:** a dead probe's capture carried a false phase label (pre-boot read labeled steady-state); verifying content was not enough — the timing label is part of the evidence. Cost: a full refutation probe round.
+**Fix:** AGENTS.md Evidence Contract 4a: verdict-first header with phase label; every capture declares WHEN it was taken (frame, boot state, run-log ordering).
+**Recurrence:** 1 time, 1 session.
+
+### 10.3 The Dead-Probe Pattern
+**What broke:** five probes died pre-report in one session (context filled after analysis); the incremental discipline saved the data, verdict-first header saved the answer.
+**Fix:** AGENTS.md rule 4a + how-debug protocol: probe deliverables carry THE ANSWER AT THE TOP at each step; dying probes leave verdict, not just data.
+**Recurrence:** 1 time, 1 session, now codified in AGENTS.md 4a + how-debug.
+
+### 10.4 The Arithmetic-Closed Gate
+**What broke:** F712 chain's five rounds dispatched on an INFERRED term (probe's own not-verified list); the probe-gate should require arithmetic closed before fix dispatch.
+**Fix:** probe-gate requires arithmetic-closed verification (all terms measured independently) before fix dispatch.
+**Recurrence:** 1 time, 1 session, now codified in AGENTS.md 8f.
+
+### 10.5 The Substrate Misdiagnosis
+**What broke:** F712 palette ghost was Mode-3 VRAM (16BPP, no palette lookup) — the "palette animation" was substrate; chasing the mechanism before verifying substrate wasted sessions.
+**Fix:** AGENTS.md rule 8f probe-gate: verify SUBSTRATE before chasing mechanism; static palette RAM is checkable in one probe step.
+**Recurrence:** 1 time, 1 session, now codified in AGENTS.md 8f.
+
+### 10.6 The Double-Pipe Row-Edit Bug
+**What broke:** ad-hoc cells[-2] append pattern caused three WORKPLAN row-edit failures; cured structurally by scripts/check/bank_row.py (gate before/after with rollback).
+**Fix:** bank_row.py enforces 6-field shape with row-anchored insert guard; verify with awk -F'|' '$2 ~ / F[0-9]+ / {print NF}' after any row batch.
+**Recurrence:** 3 instances, 1 session, now codified in AGENTS.md 24a.
+
+
+### 10.7 The halt-wake/SWI-return conflation
+**What broke:** _deliver_irq was designed for the SWI-RETURN scenario (the PC at SWI+4) and the halt-wake scenario (the PC at the halt site) was CONFLATED into it — the resume-path's PC check rejected 70,428 wakes/frame while the dispatch fired 69,744 times; the unconditional fix broke the rendering 100% (the conflation confirmed: the two control-flow events need SEPARATE paths — the wake clears the halt, the handler dispatches at the instruction boundary in its designed context).
+**Fix:** The halt-wake path and SWI-return path are now separate; the wake clears the halt, the handler dispatches at the instruction boundary.
+**Recurrence:** 1 session.
+
+### 10.8 The parallel-path verification gap
+**What broke:** the --use-existing flag's verification was single-ROM only — the parallel sweep's worker signature was never tested; the starmap's 6-arg tuples hit the 4-5-arg run_single_rom_worker → the TypeError at pool startup → the 45-min wedge. The rule: a harness change's verification MUST include the parallel path (the rule 8b's infrastructure).
+**Fix:** The parallel path is now tested; the worker signature mismatch is caught at dispatch.
+**Recurrence:** 1 session.
+
+### 10.9 The pkill self-match
+**What broke:** pgrep/pkill -f patterns match the orchestrator's OWN command line (the pattern text is IN the command) — three self-kills in one session; the standing cure: the bracket-class trick (pgrep -f 'run_test[s]') — the pattern's bracket text never matches itself.
+**Fix:** The bracket-class trick (pgrep -f 'run_test[s]') is now the standard; anchored patterns cannot self-match.
+**Recurrence:** 1 session.
+
+### 10.10 The read-partial-write-full bug
+**What broke:** a doc-edit lane read `docs/reference/test-roms.md`'s HEAD (the first lines), modified what it saw, and WROTE THE WHOLE FILE with only the lines it had read — the 91 per-ROM sections collapsed 1874→7 lines; caught by the commit's stat line (1871 deletions on a "small header edit").
+**Fix:** the read-partial-write-full bug is now the 10.10 retro entry; the doc-edit guard (memory 12751) adds a line-count sanity check to gates: doc lanes EDIT via find/replace (preserving the unread parts), never full-file writes on partial reads; any lane editing a file over ~200 lines verifies the post-write line count vs the pre-write (a >20% collapse is the signature); the orchestrator reads the commit's stat before accepting a doc batch.
+**Guard:** `scripts/check/doc_edit_guard.py` — a line-count sanity check that fires on >20% collapse.
+**Recurrence:** 1 session, now codified in AGENTS.md doc-edit guards.
+## 11. Quick Reference: P0 Speedups (Updated)
+
+| ID | Script/Rule | Purpose |
+|----|-------------|--------|
+| S-001 | scripts/verify/validate_golden.py | Validate golden PNG 240x160, >200B |
+| S-006 | scripts/verify/ensure_fresh_build.sh | Binary mtime > source mtime |
+| FS-11 | scripts/verify/perf_canary.sh | Distinguish perf vs correctness |
+| FS-10 | AGENTS.md rule 8d | Regression uses run_tests.py |
+| Rule #26a | AGENTS.md | One shared-code fix at a time |
+| Rule #8c | AGENTS.md | Verify explorer pattern claims |
+| Rule #8f | AGENTS.md | Probe-gate: arithmetic-closed before fix |
+| AGENTS.md 4a | Evidence Contract | Verdict-first + phase-label for probes |
+| AGENTS.md 24a | WORKPLAN row discipline | 6-field shape, row-anchored insert |
+
+**Total:** 9 themes, 24 subcategories, 66 occurrences
+**Sources:** 20 files (2026-10-20 to 2026-12-11)

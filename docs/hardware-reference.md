@@ -124,3 +124,48 @@ The mGBA HLE BIOS VBlankIntrWait handler at 0x01C4 performs:
 Game ROM code is responsible for setting IE.0 and DISPSTAT.3 before calling VBlankIntrWait. All working ROMs do this (verified: mGBA's `GBATestIRQ` requires `IE & IF != 0` to schedule IRQ, and `_triggerIRQ` requires both `IE & IF != 0` AND `IME` to fire).
 
 **Runtime implementation:** The transpiler's VBlankIntrWait handler (in `game_loop.py`, `cpu.py`, `arm7tdmi.py`) matches HLE BIOS behavior: sets IME=1, clears IF.0, halts. Does NOT set IE.0 or DISPSTAT.3.
+
+## Timing Model (mGBA)
+
+The per-instruction cycle costs mGBA charges, verified from the source in this checkout (`mgba/`). This is the calibration reference for any cycle-model work (the transpiler is calibrated against mGBA, not raw GBATEK — see the discrepancies at the end).
+
+### Region waitstates (after init: `GBAAdjustWaitstates(0)` + `GBAAdjustEWRAMWaitstates(0x0D00)`, `mgba/src/gba/memory.c:129-130`)
+
+| Region | nonseq16 | seq16 | nonseq32 | seq32 | Source |
+|--------|----------|-------|----------|-------|--------|
+| IWRAM  | 0 | 0 | 0 | 0 | base tables (`memory.c:35-38`, index 3) |
+| EWRAM  | 2 | 2 | 5 | 5 | `GBAAdjustEWRAMWaitstates` (`memory.c:1754-1763`) |
+| ROM0   | 4 | 2 | 7 | 5 | `GBAAdjustWaitstates` (`memory.c:1686-1717`) |
+
+IWRAM is zero-waitstate in all four tables — IWRAM data access and IWRAM-resident instruction fetches carry no region penalty.
+
+### The per-instruction model
+
+Total = fetch + data access + POST_BODY.
+
+- **Fetch**: `1 + activeSeqCycles{32,16}` — ARM uses the 32-bit seq waitstates, Thumb the 16-bit (`isa-arm.h:13`, `isa-thumb.c:50`, `memory.c:373-376`). For IWRAM code the fetch is 1 cycle (ARM and Thumb identical); for ROM0 code it is 6 (ARM) / 3 (Thumb).
+- **Data access**: a flat base + the data region's nonseq waitstate. Loads: base 2 (`memory.c:523-528`, `:639`, `:750`); stores: base 1 (`memory.c:869`, `:1014`, `:1100`). IWRAM data adds 0; EWRAM adds 2/5 (16/32-bit); ROM adds 4/7.
+- **POST_BODY** (loads/stores only): `activeNonseqCycles - activeSeqCycles` (`isa-arm.c:269-276`, `isa-thumb.c:52-56`). For IWRAM code it is 0; for ROM0 code it is 2.
+
+### Per-instruction totals for IWRAM-resident code
+
+| Op | Data region | Total |
+|----|-------------|-------|
+| ALU (any) | — | **1** |
+| LDR/LDRH/LDRB (any width) | IWRAM | **3** |
+| LDR (32-bit) | EWRAM / ROM | **8 / 10** |
+| LDRH/LDRB | EWRAM / ROM | **5 / 7** |
+| STR/STRH/STRB (any width) | IWRAM | **2** |
+| STR (32-bit) | EWRAM | **7** |
+| STRH/STRB | EWRAM | **4** |
+
+For comparison, ROM0-resident code: ALU = 6 (ARM) / 3 (Thumb); a 32-bit LDR from ROM data = 17 (ARM). IWRAM-resident code runs ~2-6x faster per instruction than ROM-resident code — a cycle model that charges ROM fetch terms for IWRAM-installed code (e.g. through a dispatch redirect) overcharges by that factor (measured on proposal's decompressor: ~3.2x, F699).
+
+### Calibration sanity check
+
+The proposal decompressor census: 4.78M instructions in ~9.8M cycles ≈ 2.05 cycles/instruction. With a ~60% ALU / 20% load / 20% store mix, the model predicts 1.6 (IWRAM-data) to 2.2 (ROM-data) — consistent with a decompressor reading mixed IWRAM/ROM data.
+
+### Known mGBA-vs-GBATEK discrepancies (use mGBA's model — the transpiler is calibrated against it)
+
+- GBATEK charges 1N + 1I = 2 cycles for a simple IWRAM ALU; mGBA charges 1 (no separate internal cycle).
+- GBATEK charges IWRAM data per-width (16-bit = 1, 32-bit = 2); mGBA charges a flat base (loads 2, stores 1) regardless of width.

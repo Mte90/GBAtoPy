@@ -1259,7 +1259,13 @@ pub fn generate_python_code(
         ));
     }
 
-    fs::write(output_path, &code).map_err(|e| format!("Failed to write output: {}", e))?;
+    // Atomic write (F696): a plain fs::write truncates then fills — a concurrent
+    // reader (the harness's L2 python3 run on the shared artifact path) can see a
+    // mid-write prefix (the combo line-800 missing-colon SyntaxError). Write to a
+    // temp sibling then rename, which is atomic on POSIX.
+    let tmp_path = std::path::Path::new(output_path).with_extension("py.tmp");
+    fs::write(&tmp_path, &code).map_err(|e| format!("Failed to write temp output: {}", e))?;
+    fs::rename(&tmp_path, output_path).map_err(|e| format!("Failed to rename output into place: {}", e))?;
 
     println!(
         "Generated {} lines of Python to {}",

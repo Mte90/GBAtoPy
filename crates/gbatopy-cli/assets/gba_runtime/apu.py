@@ -5,6 +5,7 @@ from collections import deque
 import array
 import threading
 import queue as queue_module
+import struct
 
 # Optional Numba JIT support
 try:
@@ -267,30 +268,40 @@ class NoiseChannel:
 
 
 class FIFO:
-    """Direct Sound FIFO buffer"""
+    """Direct Sound FIFO buffer
+    
+    Hardware FIFO is 8 SAMPLES of 32-bit words.
+    mGBA: audio.c:292-341 GBAAudioSampleFIFO — stores 32-bit samples.
+    """
 
     def __init__(self):
+        # Hardware FIFO holds 8 32-bit words (32 bytes), not 8 bytes
         self.data = deque(maxlen=8)
-        self.timer = 0
-        self.timer_period = 1  # Will be set by DMA
+        self._timer = 0
+        self._timer_period = 1  # Drains at sample_rate Hz (meters hardware timer)
         self.enabled = False
         self.volume_left = 0
         self.volume_right = 0
         self._dma = None  # Reference to DMA controller for FIFO trigger
 
     def write(self, value: int):
-        """Write a byte to FIFO"""
-        self.data.append(value & 0xFF)
+        """Write a 32-bit word to FIFO (hardware uses 32-bit samples).
+        
+        DMA writes 4 bytes per FIFO word. We store complete words.
+        """
+        self.data.append(value & 0xFFFFFFFF)
 
     def attach_dma(self, dma):
         """Attach DMA controller for FIFO empty trigger."""
         self._dma = dma
 
     def read(self) -> int:
-        """Read a byte from FIFO and trigger DMA if FIFO becomes empty.
+        """Read a 32-bit word from FIFO and trigger DMA if FIFO becomes empty.
         
         mGBA reference: GBAAudioSampleFIFO (audio.c:292-317) refills when room>4,
         i.e., when len(self.data) < 4 (fire below 4 samples remaining).
+        
+        Returns the full 32-bit word.
         """
         if self.data:
             value = self.data.popleft()
@@ -301,16 +312,20 @@ class FIFO:
                 elif self is self._dma._apu.fifo_b:
                     self._dma.fifo_b_empty_fire()
             return value
-        return 128  # Silence
+        return 0x80808080  # Silence (128-centered 16-bit word)
 
     def step(self, sample_rate: int) -> int:
-        """Generate one sample from FIFO."""
+        """Generate one sample from FIFO.
+        
+        Drains 1 word per call (at sample_rate Hz). The DMA refills
+        the FIFO when it drops below 4 words, at the SOUNDCNT_H timer rate.
+        """
         if not self.enabled:
             return 0
 
-        self.timer += 1
-        if self.timer >= self.timer_period and self.data:
-            self.timer = 0
+        self._timer += 1
+        if self._timer >= self._timer_period and self.data:
+            self._timer = 0
             return self.read()
 
         # mGBA audio.c GBAAudioSampleFIFO: refill is evaluated at every sample

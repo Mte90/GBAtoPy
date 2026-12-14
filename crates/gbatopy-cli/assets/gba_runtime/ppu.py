@@ -730,9 +730,12 @@ class PPU:
         self.win1_top = 0
         self.win1_bottom = 160
 
-        # Per-scanline latched window flags
-        self._win0_active = False
-        self._win1_active = False
+        # F714 FIX: Track the previous line's vcount (before increment) for
+        # phase-aware VCOUNT reads. mGBA increments vcount at the HBLANK→HDRAW
+        # transition (next line's Hdraw start), so VCOUNT reads N throughout
+        # scanline N (both HDRAW and HBLANK phases). We store the pre-increment
+        # vcount to return the correct value during HBLANK.
+        self._prev_vcount = 0
 
         # Edge-triggered window Y state. mGBA's GBAVideoSoftwareRendererStepWindow
         # (mgba/src/gba/renderers/video-software.c:881-890) turns a window ON only when
@@ -1136,11 +1139,13 @@ class PPU:
             return dispcnt
 
         # VCOUNT read — return current scanline counter.
-        # The value is latched at the START of each scanline by step_scanline().
+        # F714 FIX: Use _prev_vcount (latched at scanline start) instead of
+        # self.vcount (which is incremented at line-end) to match mGBA's phase
+        # semantics: VCOUNT reads N throughout scanline N (both HDRAW and HBLANK).
         elif addr == self.REG_VCOUNT:
-            if 0 <= self.vcount < 228:
-                return self._vcount_snapshot[self.vcount]
-            return self.vcount
+            if 0 <= self._prev_vcount < 228:
+                return self._vcount_snapshot[self._prev_vcount]
+            return self._prev_vcount
 
         # DISPSTAT read — return per-scanline latched value.
         # Games polling DISPSTAT mid-scanline need the value latched at the
@@ -1155,13 +1160,17 @@ class PPU:
                 # VBlank bit: set when vcount >= 160 (VBlank period)
                 if self.vcount >= self.screen_height:
                     dispstat |= 0x0001
-                # HBlank bit: cycle-accurate (F609)
-                # HBlank period starts at cycle 1006 of the 1232-cycle scanline.
-                # HBlank lasts until the END of the scanline (cycle 1231).
-                # During the visible period (cycles 0-1005), HBlank=0.
-                # During HBlank (cycles 1006-1231), HBlank=1.
+                # HBlank bit: cycle-accurate (F609; the F703 license probe, 2026-12-09)
+                # The HBlank bit is a PHASE, not a one-way latch: mGBA sets it at the
+                # Hblank phase start (cycle 1008, VIDEO_HDRAW_LENGTH — live-confirmed)
+                # and CLEARS it at the next line start (cycle 1232, video.c:165 —
+                # live-confirmed: the bit reads 0 at the line-end overshoot 1233-1239,
+                # which falls in the next scanline's Hdraw phase). The old unbounded
+                # window (>= 1006, no cap) kept the bit 1 through the overshoot, making
+                # HBL-unset edges structurally unobservable for the timing class (the
+                # F684 poison: basic/exact-timing's STAT-edge measurements never ran).
                 cycle_offset = getattr(self, '_cycle_offset_this_scanline', 0)
-                if 1006 <= cycle_offset:
+                if 1008 <= cycle_offset < 1232:
                     dispstat |= 0x0002
                 # LYC match bit: cycle-accurate (F609)
                 # VCount flag is set at cycle 111 of the scanline, not at the end.
@@ -1637,7 +1646,6 @@ class PPU:
     def step_scanline(self):
         """Advance one scanline during instruction execution.
         Delegates to step_scanline_pre() then step_scanline_post().
-        Zero behavior change — identical to original sequence.
         """
         self.step_scanline_pre()
         self.step_scanline_post()
@@ -1999,6 +2007,9 @@ class PPU:
         """Capture/render half: snapshots, state latching, Mode 2 render.
         Called by step_scanline() before step_scanline_post().
         """
+        # F714 FIX: Latch the pre-increment vcount (this line's vcount, N)
+        # for phase-aware VCOUNT reads during HBLANK.
+        self._prev_vcount = self.vcount
         
         if self.vcount == 0:
             # Frame-scoped initialization (non-clearing pieces)
@@ -2300,6 +2311,20 @@ class PPU:
         # PART-1 FIX: Check for mode divergence — the marshal latched mode at vcount-0,
         # but the live self.mode may have changed mid-frame. If diverged, re-marshall.
         if y < self.screen_height:
+            # PER-SCANLINE BACKDROP (F695): fill this line's backdrop from the
+            # frame_begin-captured palette-0 snapshot — the batch path fills
+            # per-scanline (its _render_mode0 :2570-2578); without this the
+            # per-line path flattens mid-frame palette-0 rewrites (dynamic-isometric's
+            # sky gradient) to the frame-start color. Mode 2 EXEMPT: its rows are
+            # owned by the step_scanline fitted-split path (the F621 contract's
+            # skip-route) — filling here would clobber its just-rendered lines.
+            if self.mode != 2:
+                _snap = self._backdrop_snapshots[y] if y < len(self._backdrop_snapshots) else None
+                if _snap is not None:
+                    _color = (_c5to8(_snap & 0x1F), _c5to8((_snap >> 5) & 0x1F), _c5to8((_snap >> 10) & 0x1F))
+                    _row = self.framebuffer[y]
+                    for _x in range(self.screen_width):
+                        _row[_x] = _color
             if hasattr(self, '_m_params_latched_mode') and self.mode != self._m_params_latched_mode:
                 # Mode changed mid-frame — re-marshall for the live mode
                 self._marshal_mode_params()
@@ -2341,7 +2366,7 @@ class PPU:
                     y, self._m_params_dispcnt_snapshot, p['vram_bytes'], p['palette_bytes'], p['palette_rgb'],
                     p['palette_np'], p['vram_np'], p['backdrop_rgb'], p['backdrop_rgb_arr'],
                     self._m_params_snaps, self.framebuffer, self.layer_origin, self._m_params_sw, self._m_params_sh,
-                    len(p['vram_bytes']), len(self._m_params_snaps), self._m_params_win_active,
+                    len(p['vram_bytes']), len(self._m_params_snaps),
                     p['sx'], p['sy']
                 )
             elif self.mode == 5:
@@ -2350,7 +2375,7 @@ class PPU:
                 p['sx'], p['sy'] = self._render_mode5_scanline(
                     y, self._m_params_snaps, self.framebuffer, self.layer_origin, self._m_params_sw, self._m_params_sh,
                     p['bw'], p['bh'], len(p['vram_bytes']), len(self._m_params_snaps), self._m_params_win_active,
-                    p['backdrop_rgb'], p['sx'], p['sy']
+                    p['backdrop_rgb'], p['sx'], p['sy'], p['vram_bytes']
                 )
             
             # PART-3 FIX: Frame-end sprite/blend post-pass for the per-line path.
@@ -3954,13 +3979,13 @@ class PPU:
         # Per-scanline render loop
         for y in range(sh):
             sx, sy = self._render_mode5_scanline(y, snaps, fb, lo, sw, sh, bw, bh, vlen, n_snaps,
-                                               win_active, backdrop_rgb, sx, sy)
+                                               win_active, backdrop_rgb, sx, sy, vram_bytes)
 
         if self.obj_enable:
             self._render_sprites(0x3F, oam_snapshot=self._oam_snapshot)
 
     def _render_mode5_scanline(self, y: int, snaps, fb, lo, sw, sh, bw, bh, vlen, n_snaps,
-                                   win_active, backdrop_rgb, sx, sy):
+                                   win_active, backdrop_rgb, sx, sy, vram_bytes):
         """Render one scanline of Mode 5 (E3 per-line unit - STAGE 5 extracted).
 
         This is the true per-scanline body: affine transform and bitmap render for scanline y.

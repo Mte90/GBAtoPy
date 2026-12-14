@@ -505,6 +505,7 @@ def _run_game_loop(headless=False, frame_limit=None, screenshot_path=None, scale
     # HBlank lasts until the END of the scanline (cycle 1231).
     _hblank_start_offset = 1008
     _hblank_end_offset = 1232
+    _WAKE_POLL_CYCLES = 4  # THE WAKE-POLL PSEUDO-STATE's cycle charge (a HALT's typical cost)
     __DELIVER_IRQ_BODY__
     # Use module-level hook_manager (created by codegen and attached to memory)
     hook_manager = globals().get('hook_manager')
@@ -570,8 +571,34 @@ def _run_game_loop(headless=False, frame_limit=None, screenshot_path=None, scale
                         # Advance past this event so it doesn't fire again mid-line
                         _event_idx += 1
                         _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
-                if _cpu_halted or _hold_state == 'waiting' or getattr(_interp_cpu, '_halted', False) or ic >= mi:
+                if ic >= mi:
                     break
+                if _cpu_halted or _hold_state == 'waiting' or getattr(_interp_cpu, '_halted', False):
+                    # THE WAKE-POLL PSEUDO-STATE (executable, not a control-flow bypass)
+                    # The halted CPU executes a wake-poll step each iteration:
+                    #   1. Poll the WAKE condition: (IF & IE) != 0 — NO IME (wake regardless of IME)
+                    #   2. IF wake: check IME to decide DISPATCH (handler runs only if IME=1)
+                    #      - If IME=1: call _deliver_irq() with origin='halt_wake' (the handler runs)
+                    #      - If IME=0: CPU resumes WITHOUT handler (halt ends, main thread continues)
+                    #   3. Advance the cycle accounting (the PPU steps around it)
+                    #   4. Loop (no ic advance — no ROM instructions execute)
+                    # THE WAKE/DISPATCH SPLIT (hardware truth, GBATEK):
+                    #   - WAKE: ends when IE & IF != 0 — REGARDLESS of IME
+                    #   - DISPATCH: handler enters only if IME is set (IME gates the vector)
+                    # SCENARIO DETECTION (F707 v2): the halt-wake path sets _irq_origin='halt_wake'
+                    # to distinguish from SWI-return (origin='swi_return'). The flag resets after
+                    # dispatch, and the SWI-return path keeps its existing convention (PC at SWI+4).
+                    pending = _irq_obj is not None and (_irq_obj.if_reg & _irq_obj.ie_reg)
+                    if pending:
+                        # Wake condition met (IF & IE pending). Now check IME for dispatch.
+                        ime_live = (memory.io[0x208] | (memory.io[0x209] << 8)) & 0x0001
+                        if ime_live:
+                            # IME=1: DISPATCH the handler (_deliver_irq) with halt-wake origin
+                            _deliver_irq(origin='halt_wake')
+                        # else: IME=0: CPU resumes WITHOUT handler (halt ends, main thread continues)
+                    _cycles_this_scanline += _WAKE_POLL_CYCLES
+                    ppu_instance._cycle_offset_this_scanline = _cycles_this_scanline
+                    continue
                 pc = registers[15]
                 if _trace_file:
                     _cur_w = registers[_watch_reg_idx] if _watch_reg_idx is not None else None
@@ -806,6 +833,10 @@ def _run_game_loop(headless=False, frame_limit=None, screenshot_path=None, scale
                     # Drain line-end events INLINE within the SAME iteration (no while re-entry)
                     # Post-half: fire/increment (DMA fire, vcount increment)
                     ppu_instance.step_scanline_post()
+                    # THE UNIFIED RENDER CONTRACT (F621): the per-line draw at
+                    # the mediated seam (the M2 line-end).
+                    if _scanline < 160:
+                        ppu_instance.render_scanline_separated(_scanline)
                     _deliver_irq()
                     ppu_instance.recapture_window_snapshot()
                     if _has_timers:
@@ -818,7 +849,7 @@ def _run_game_loop(headless=False, frame_limit=None, screenshot_path=None, scale
                     # (after handler completes, not at line-end before handler runs).
                     _event_idx += 1
                     _next_event_cycle = _events_this_line[_event_idx][0] if _event_idx < len(_events_this_line) else None
-        ppu_instance.render_frame()
+        pass  # render_frame retired: the per-line path replaced the batch (the F621 contract)
         if _audio_buf is not None:
             _audio_buf.extend(apu_instance._generate_samples(_audio_synth_per_frame))
         # Frame-end callback (on_frame_end) or headless audio capture

@@ -175,9 +175,9 @@ def test_sprite_sizes_horizontal():
     ppu, memory = make_ppu()
     
     sizes = ppu.SPRITE_SIZES[1]
-    expected = {0: (8, 16), 1: (16, 8), 2: (32, 16), 3: (16, 32)}
+    expected = {0: (16, 8), 1: (32, 8), 2: (32, 16), 3: (64, 32)}
     
-    # Note: shape 1 size 0 is 8x16 (vertical), size 1 is 16x8 (horizontal)
+    # GBATEK 7.4.2: shape 1 = horizontal rectangles (wider than tall)
     assert sizes == expected, f"Horizontal sizes mismatch: {sizes} != {expected}"
     
     print("✓ test_sprite_sizes_horizontal passed")
@@ -188,8 +188,9 @@ def test_sprite_sizes_vertical():
     ppu, memory = make_ppu()
     
     sizes = ppu.SPRITE_SIZES[2]
-    expected = {0: (8, 32), 1: (16, 16), 2: (32, 8), 3: (8, 8)}
+    expected = {0: (8, 16), 1: (8, 32), 2: (16, 32), 3: (32, 64)}
     
+    # GBATEK 7.4.2: shape 2 = vertical rectangles (taller than wide)
     assert sizes == expected, f"Vertical sizes mismatch: {sizes} != {expected}"
     
     print("✓ test_sprite_sizes_vertical passed")

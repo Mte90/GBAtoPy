@@ -2001,7 +2001,8 @@ class ISRHandler:
             if pending & (1 << irq_bit):
                 if irq_bit in self._handlers:
                     self._handlers[irq_bit]()
-                self.interrupts.if_reg &= ~(1 << irq_bit)
+                # NOTE: Do NOT auto-clear IF flag; hardware leaves it set until ROM acknowledges via write-1-to-clear.
+                # Auto-clearing hides the flag from ROM polling (irq_delay bug root cause).
                 
                 if 8 <= irq_bit <= 11:
                     ch = irq_bit - 8

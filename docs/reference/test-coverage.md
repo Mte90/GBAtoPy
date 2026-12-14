@@ -393,8 +393,8 @@ make all
 
 **Current state (with hw-test + velipso):**
 - **CPU:** 95% coverage (jsmolka)
-- **DMA:** 100% coverage (hw-test) ✅ **RESOLVED**
-- **Timers:** 100% coverage (hw-test) ✅ **RESOLVED**
+- **DMA:** Tested by hw-test ROM (exact-timing.gba is MARGINAL 12.75% — timing class, F501); coverage claim **STALE** — re-measure with `python3 scripts/verify/coverage_tracker.py /tmp/exact-timing.py` after transpilation
+- **Timers:** Tested by hw-test ROM (exact-timing.gba is MARGINAL 12.75% — timing class, F501 clock); coverage claim **STALE** — re-measure with `python3 scripts/verify/coverage_tracker.py /tmp/exact-timing.py` after transpilation
 - **Interrupts:** 50% coverage (jsmolka VBlank + hw-test irq-delay)
 - **Display:** 70% coverage (jsmolka Mode 0/3 + hw-test PPU tests)
 - **Audio:** 30% coverage (velipso basic playback)

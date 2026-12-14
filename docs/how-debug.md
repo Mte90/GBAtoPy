@@ -681,3 +681,15 @@ Before writing custom probes, use the built-in mechanisms:
 4. Verify memory contents after each loop
 5. Check dispatch table has all required functions
 6. Test with `--frame=1` first, then increase if needed
+
+## The Dead-Probe Protocol (2026-12-10: five probes died pre-report in one session)
+
+A probe that reports "completed without a text response" has usually hit its context limit AFTER writing its deliverable. The recovery protocol:
+
+1. **Read the deliverable's HEADER first** — with the verdict-first discipline (AGENTS 4a) the answer is at the top; read it before anything else.
+2. **Verify the phase labels** — every capture must declare WHEN it was taken (frame, boot state, run-log ordering). A capture whose timing label doesn't verify is NOT evidence (the walk_die.log instance: a pre-boot IWRAM read labeled "steady state" produced a false "the list head is NULL" banking that cost a full refutation probe round).
+3. **Take the decisive datum inline** — the one number the probe was dispatched for; measure it first-hand before reading the rest of the partial.
+4. **Never bank from an unlabeled section** — the banking waits for the phase-verified reading.
+
+The incremental-write discipline (append to the deliverable after EACH step) is what saves the data — it is mandatory in every probe brief. The verdict-first header is the second half of the same insurance.
+
