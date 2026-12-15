@@ -373,7 +373,12 @@ def _interp_fallback(registers, cpsr, max_steps=2000, irq_return_pc=None, _irq_c
     _YIELD_INTERVAL = 10
     while _step_count < max_steps:
         _pc = _interp_cpu.registers[15]
-        if not (0x02000000 <= _pc < 0x02040000
+        # F707: Add BIOS region (0x00000000-0x00004000) to allowed regions.
+        # BIOS vectors and routines are legitimate hardware addresses that the
+        # interpreter must execute. Without this, escapes to BIOS code are
+        # classified as 'unmapped_pc' and the CPU halts.
+        if not (0x00000000 <= _pc < 0x00004000  # BIOS region
+                or 0x02000000 <= _pc < 0x02040000
                 or 0x03000000 <= _pc < 0x03008000
                 or 0x04000000 <= _pc < 0x04000400
                 or 0x05000000 <= _pc < 0x05000400

@@ -102,29 +102,46 @@ class ARM7TDMI:
         self.bios = BIOS(self.memory)
 
     def _switch_mode(self, new_mode: int):
-        """Swap banked SP/LR (and r8-r12 for FIQ) on mode change."""
+        """Swap banked SP/LR (and r8-r12 for FIQ) on mode change.
+        
+        SYSTEM mode (0x1F) shares the same register bank as User mode (0x10) —
+        the hardware truth: SYSTEM exists to access the USER bank from a privileged
+        mode. The alias is in the DATA (both modes index ONE slot), not just the
+        comment: a separate SYSTEM slot leaves the registers in the wrong state
+        (the F707 escape class: the handler trampoline's SYSTEM-mode stack ops
+        reading the IRQ bank's values — the wild return).
+        PC (R15) must be preserved across the switch. Only SP (R13) and LR (R14)
+        are banked, not PC.
+        """
+        # The mode→bank alias: SYSTEM and USER share ONE bank slot
+        _BANK_OF = {0x10: 0x10, 0x1F: 0x10, 0x11: 0x11, 0x12: 0x12, 0x13: 0x13, 0x17: 0x17}
         old_mode = self.mode
         if new_mode == old_mode:
             return
 
-        # Save outgoing mode's banked registers
-        if old_mode in self.banked_sp_lr:
-            bank = self.banked_sp_lr[old_mode]
+        # Save outgoing mode's banked registers (SP/LR and r8-r12 for FIQ)
+        _old_bank = _BANK_OF.get(old_mode, old_mode)
+        if _old_bank in self.banked_sp_lr:
+            bank = self.banked_sp_lr[_old_bank]
             bank['sp'] = self.registers[13]
             bank['lr'] = self.registers[14]
-            if old_mode in (0x10, 0x1F, 0x11):  # User/System/FIQ bank r8-r12
+            if _old_bank in (0x10, 0x11):  # User/System(shared)/FIQ bank r8-r12
                 bank['r8'] = self.registers[8]
                 bank['r9'] = self.registers[9]
                 bank['r10'] = self.registers[10]
                 bank['r11'] = self.registers[11]
                 bank['r12'] = self.registers[12]
 
-        # Load incoming mode's banked registers
-        if new_mode in self.banked_sp_lr:
-            bank = self.banked_sp_lr[new_mode]
+        # Load incoming mode's banked registers (SP/LR and r8-r12 for FIQ)
+        # CRITICAL: PC (R15) is NEVER loaded from the banked_sp_lr dict,
+        # because SYSTEM mode shares the same bank as User mode.
+        # Only SP and LR are banked; PC must be preserved across mode switches.
+        _new_bank = _BANK_OF.get(new_mode, new_mode)
+        if _new_bank in self.banked_sp_lr:
+            bank = self.banked_sp_lr[_new_bank]
             self.registers[13] = bank['sp']
             self.registers[14] = bank['lr']
-            if new_mode in (0x10, 0x1F, 0x11):  # User/System/FIQ bank r8-r12
+            if _new_bank in (0x10, 0x11):  # User/System(shared)/FIQ bank r8-r12
                 self.registers[8] = bank['r8']
                 self.registers[9] = bank['r9']
                 self.registers[10] = bank['r10']

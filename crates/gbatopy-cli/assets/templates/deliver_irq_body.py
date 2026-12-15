@@ -85,12 +85,14 @@
         # THE RESUME PATH fires at the stub re-hold drain (PC == _irq_return_pc), NOT at gate wake.
         # _just_woke_from_hold signals that we're at gate wake and should skip the resume path.
         # SCENARIO DETECTION (F707 v2): halt-wake-origin resumes validate against the HALT-SITE
-        # PC (or skip the PC validation — the halt-wake resumes where it stopped, by construction);
+        # PC ONLY (the halt-wake resumes where it stopped, by construction);
         # SWI-return keeps its existing convention (PC at SWI+4).
-        if _irq_return_pc is not None and not _just_woke_from_hold and _irq_origin != 'halt_wake':
-            _bx_lr_return = (registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFF) or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFC) or registers[15] == ((_irq_return_pc + 2) & 0xFFFFFFFF))
-            if registers[15] != _irq_return_pc and not _bx_lr_return:
-                return
+        if _irq_return_pc is not None and not _just_woke_from_hold:
+            if _irq_origin != 'halt_wake':
+                _bx_lr_return = (registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFF) or registers[15] == ((_irq_return_pc + 4) & 0xFFFFFFFC) or registers[15] == ((_irq_return_pc + 2) & 0xFFFFFFFF))
+                if registers[15] != _irq_return_pc and not _bx_lr_return:
+                    return
+            # the restore proceeds for ALL origins (the halt-wake's I-restore was the missing piece)
             _resume_pc = _irq_return_pc
             _irq_return_pc = None
             # BIOS trampoline epilogue: pop the IRQ frame by restoring sp_irq BEFORE
@@ -136,7 +138,9 @@
                     if _pending_hblank and not _pending_vblank:
                         _halt_reason = "hblank"
                 # else: VBlank delivered, end VBlankIntrWait sequence (already set at line 41)
-            elif _bx_lr_return:
+            # halt-wake returns: PC is already correct (saved at entry), no restoration needed
+            # non-halt-wake returns: restore via BX LR convention if applicable
+            if _irq_origin != 'halt_wake' and _bx_lr_return:
                 registers[15] = _resume_pc
             return
         _pending = _irq.if_reg & _irq.ie_reg
