@@ -289,40 +289,55 @@ def test_noise_channel_envelope():
 
 
 def test_fifo_write_read_reset():
-    """FIFO: write, read, and reset operations (the F732 word-queue semantics: the queue holds 32-bit WORDS, the empty read returns the word-silence 0x80808080 — one 0x80 byte per channel)."""
+    """FIFO: write, read, and reset operations.
+    
+    After the F732 GBATEK correction: the FIFO stores 32-bit words, each word
+    = FOUR 8-bit samples (the DACs are 8-bit, mono per channel). The byte-wise
+    write() accumulates little-endian until the word completes; read() returns
+    the full 32-bit word; the empty queue returns the silence word.
+    """
     fifo = FIFO()
     
-    # Write bytes
-    fifo.write(0x42)
-    fifo.write(0x7F)
-    fifo.write(0x00)
+    # Byte-wise writes accumulate little-endian into one word
+    fifo.write(0x11)
+    fifo.write(0x22)
+    fifo.write(0x33)
+    fifo.write(0x44)
     
-    # Read back
-    assert fifo.read() == 0x42, f"First read should be 0x42, got 0x{fifo.read():02X}"
-    assert fifo.read() == 0x7F, f"Second read should be 0x7F, got 0x{fifo.read():02X}"
-    assert fifo.read() == 0x00, f"Third read should be 0x00, got 0x{fifo.read():02X}"
+    # Read back as the 32-bit word: byte0 | byte1<<8 | byte2<<16 | byte3<<24
+    result = fifo.read()
+    assert result == 0x44332211, f"First read should be 0x44332211, got 0x{result:08X}"
     
-    # Empty FIFO returns the word-silence (0x80808080: one 0x80 byte per channel)
-    assert fifo.read() == 0x80808080, f"Empty FIFO should return the word-silence 0x80808080, got 0x{fifo.read():08X}"
+    # The 32-bit delivery enters the queue directly as one word
+    fifo.write_word(0xAABBCCDD)
+    assert fifo.read() == 0xAABBCCDD
+    
+    # Empty FIFO returns the word-silence (0x80808080: 128-centered bytes)
+    assert fifo.read() == 0x80808080, f"Empty FIFO should return the word-silence 0x80808080"
     
     print("✓ test_fifo_write_read_reset passed")
 
 
 def test_fifo_step_generation():
-    """FIFO: step() generates samples when enabled."""
+    """FIFO: step() generates one 8-bit sample per call (the GBATEK truth).
+    
+    After the F732 GBATEK correction: each 32-bit word = FOUR 8-bit samples,
+    consumed in little-endian byte order (byte 0 first), centered at 0
+    (the byte minus 128: range -128..127). The word pops after the 4th byte.
+    """
     fifo = FIFO()
     fifo.enabled = True
     fifo.timer_period = 1
-    fifo.write(200)
-    fifo.write(100)
+    fifo.write_word(0x11223344)
     
-    # First step should produce sample from FIFO
-    sample = fifo.step(44100)
-    assert sample == 200, f"First sample should be 200, got {sample}"
+    # The four samples in little-endian byte order, centered at 0
+    assert fifo.step(44100) == 0x44 - 128
+    assert fifo.step(44100) == 0x33 - 128
+    assert fifo.step(44100) == 0x22 - 128
+    assert fifo.step(44100) == 0x11 - 128
     
-    # Second step should produce next sample
-    sample = fifo.step(44100)
-    assert sample == 100, f"Second sample should be 100, got {sample}"
+    # The word is consumed; the empty queue steps to silence (0x80 - 128 = 0)
+    assert fifo.step(44100) == 0
     
     print("✓ test_fifo_step_generation passed")
 

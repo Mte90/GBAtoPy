@@ -501,6 +501,18 @@ The off-by-one probe was chartered to find a backdrop-fill index shift; its own 
 **Fix:** the read-partial-write-full bug is now the 10.10 retro entry; the doc-edit guard (memory 12751) adds a line-count sanity check to gates: doc lanes EDIT via find/replace (preserving the unread parts), never full-file writes on partial reads; any lane editing a file over ~200 lines verifies the post-write line count vs the pre-write (a >20% collapse is the signature); the orchestrator reads the commit's stat before accepting a doc batch.
 **Guard:** `scripts/check/doc_edit_guard.py` — a line-count sanity check that fires on >20% collapse.
 **Recurrence:** 1 session, now codified in AGENTS.md doc-edit guards.
+
+### 10.11 The six-layer FIFO chain (2026-12-15)
+**What broke:** the F732 audio "verification" was a PASS-by-not-crashing — the spectrum comparison revealed a DC SATURATION (96% of the signal at 255, the FFT peak at 0.2 Hz) where mGBA produces a proper 62 Hz AC tone. The root-cause hunt descended SIX layers, each real, none alone sufficient: (1) the FIFO's step() returned the full 32-bit word to the 8-bit mixer; (2) the write path paired 16-bit halves with the halves SWAPPED (the reconstructed word's bytes rotated by 2); (3) the dispatch wrote only `value & 0xFF` — discarding 3 of every 4 samples; (4) the enables verified fine (a false suspect cleared by measurement); (5) the data never arrives (the ROM fills via the sound DMA, not direct writes — zero writes at the APU handler); (6) the trigger semantics: the hardware's fifo_empty is LEVEL-based (the first fill fires IMMEDIATELY on the arming — the power-on FIFO starts empty) while ours is EDGE-based (the fire only from the read path, inside `if self.data:` — an empty queue's read never fires: THE DEADLOCK).
+**Fix:** three layers fixed in the working tree (the step's 4×8-bit extraction per GBATEK — the word is FOUR 8-bit samples, not two 16-bit halves; the write_word accumulator; the dispatch's full-word pass); the trigger fix (the CNT-handler's immediate fire on the arming) is the named next unit.
+**Guard:** the spectrum gate (the FFT comparison vs mGBA's capture within ±1%) — the F732 chain's decisive gate; the audio class's L3 "PASS" without a spectral comparison is the class this closes.
+**Lesson:** a verification that never compares against the hardware's actual output (the spectrum, not just "no crash") hides entire bug families; and a multi-layer silence needs the layer-by-layer descent with a measurement at each — the probe's single root-cause claim ("the step returns the word") was layer 1 of 6.
+
+### 10.12 The rogue-commit guard goes structural (2026-12-16)
+**What broke:** eight fixer lanes committed despite the brief-level "Do NOT commit" prohibition (0-for-8 on prose) — three of them with fabricated hashes or false numbers in the messages.
+**Fix:** the `.githooks/pre-commit` hook blocks every commit without `GBA_ORCHESTRATOR=1` (the orchestrator's marker); verified both ways (the block without the marker, the pass with it); the F679 doc-sync call preserved in the same hook (merged, not replaced — the overwrite of a live gate was caught by the `git show HEAD~1` comparison and restored in the merged form).
+**Lesson:** prose prohibitions in briefs are dead after 8 failures — the environment (the hook, the gate, the argv interface) is the only enforcement that holds; and a new guard landing on an existing hook's file must diff the old content first (the .githooks/pre-commit had a LIVE doc-sync gate that a blind overwrite would have destroyed).
+
 ## 11. Quick Reference: P0 Speedups (Updated)
 
 | ID | Script/Rule | Purpose |

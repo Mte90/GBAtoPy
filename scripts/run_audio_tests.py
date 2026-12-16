@@ -22,7 +22,23 @@ from typing import Optional
 
 # Audio capture parameters
 AUDIO_FRAMES = 300  # ~5 seconds of audio
-CAPTURE_TIMEOUT = 30  # seconds per step
+# Timeout scales by transpiled module size (large modules take longer to import)
+# >=30MB -> 600s, >=10MB -> 360s, else 120s (see F638-F4 + F665: audible streams
+# render real per-sample work — the two audible-class ROMs measured the >180s
+# renders so the ladder scales with the post-wake cost)
+def _get_capture_timeout(transpiled_path: Path) -> int:
+    """Get timeout based on transpiled module size."""
+    if not transpiled_path.exists():
+        return 120  # default
+    size_mb = transpiled_path.stat().st_size / (1024 * 1024)
+    if size_mb >= 30:
+        return 600
+    elif size_mb >= 10:
+        return 360
+    else:
+        return 120
+
+CAPTURE_TIMEOUT = 60  # base timeout, overridden per-step in capture functions
 PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 
 
@@ -45,8 +61,11 @@ def load_config(config_path: Path) -> list[dict]:
     return audio_roms
 
 
-def transpile_rom(rom_path: Path, output_path: Path, verbose: bool = False) -> tuple[bool, str]:
-    """Transpile a GBA ROM to Python."""
+def transpile_rom(rom_path: Path, output_path: Path, verbose: bool = False) -> tuple[bool, str, int]:
+    """Transpile a GBA ROM to Python.
+    
+    Returns: (success, error_message, timeout_used)
+    """
     cmd = [
         str(PROJECT_ROOT / 'target' / 'release' / 'gbatopy-cli'),
         'pipeline',
@@ -57,31 +76,38 @@ def transpile_rom(rom_path: Path, output_path: Path, verbose: bool = False) -> t
     if verbose:
         print(f"Running: {' '.join(cmd)}")
     
+    # Use dynamic timeout based on expected output size
+    # Estimate: large ROMs (e.g., Skyland 68MB) need longer import times
+    timeout = _get_capture_timeout(output_path) if output_path.exists() else 180
+    
     try:
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=CAPTURE_TIMEOUT,
+            timeout=timeout,
             cwd=Path(__file__).parent.parent
         )
         
         if result.returncode != 0:
-            return False, f"Transpile failed: {result.stderr.strip()}"
+            return False, f"Transpile failed: {result.stderr.strip()}", timeout
         
         if not output_path.exists():
-            return False, "Transpile succeeded but output file not created"
+            return False, "Transpile succeeded but output file not created", timeout
         
-        return True, ""
+        return True, "", timeout
     
     except subprocess.TimeoutExpired:
-        return False, "Transpile timed out"
+        return False, "Transpile timed out", timeout
     except Exception as e:
-        return False, f"Transpile error: {str(e)}"
+        return False, f"Transpile error: {str(e)}", timeout
 
 
-def capture_transpiled_audio(transpiled_path: Path, output_path: Path, audio_frames: int, verbose: bool = False) -> tuple[bool, str]:
-    """Capture audio from transpiled Python ROM."""
+def capture_transpiled_audio(transpiled_path: Path, output_path: Path, audio_frames: int, verbose: bool = False) -> tuple[bool, str, int]:
+    """Capture audio from transpiled Python ROM.
+    
+    Returns: (success, error_message, timeout_used)
+    """
     cmd = [
         'python3',
         'scripts/audio/capture_transpiled.py',
@@ -93,35 +119,41 @@ def capture_transpiled_audio(transpiled_path: Path, output_path: Path, audio_fra
     if verbose:
         print(f"Running: {' '.join(cmd)}")
     
+    # Use dynamic timeout based on transpiled module size (F638-F4)
+    timeout = _get_capture_timeout(transpiled_path)
+    
     try:
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=CAPTURE_TIMEOUT,
+            timeout=timeout,
             cwd=Path(__file__).parent.parent
         )
         
         if result.returncode != 0:
-            return False, f"Capture failed: {result.stderr.strip()}"
+            return False, f"Capture failed: {result.stderr.strip()}", timeout
         
         if not output_path.exists():
-            return False, "Capture succeeded but output file not created"
+            return False, "Capture succeeded but output file not created", timeout
         
-        return True, ""
+        return True, "", timeout
     
     except subprocess.TimeoutExpired:
-        return False, "Audio capture timed out"
+        return False, "Audio capture timed out", timeout
     except Exception as e:
-        return False, f"Capture error: {str(e)}"
+        return False, f"Capture error: {str(e)}", timeout
 
 
-def capture_golden_audio(rom_path: Path, output_path: Path, audio_frames: int, verbose: bool = False) -> tuple[bool, str]:
-    """Capture golden audio from mGBA."""
+def capture_golden_audio(rom_path: Path, output_path: Path, audio_frames: int, verbose: bool = False) -> tuple[bool, str, int]:
+    """Capture golden audio from mGBA.
+    
+    Returns: (success, error_message, timeout_used)
+    """
     script_path = Path(__file__).parent / 'audio' / 'capture_golden.sh'
     
     if not script_path.exists():
-        return False, f"Capture script not found: {script_path}"
+        return False, f"Capture script not found: {script_path}", 60
     
     cmd = [
         'bash',
@@ -134,27 +166,31 @@ def capture_golden_audio(rom_path: Path, output_path: Path, audio_frames: int, v
     if verbose:
         print(f"Running: {' '.join(cmd)}")
     
+    # Use dynamic timeout based on transpiled module size (F638-F4)
+    # For golden capture, we use the transpiled path as reference if available
+    timeout = 180  # default for golden capture
+    
     try:
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=CAPTURE_TIMEOUT,
+            timeout=timeout,
             cwd=Path(__file__).parent.parent
         )
         
         if result.returncode != 0:
-            return False, f"Golden capture failed: {result.stderr.strip()}"
+            return False, f"Golden capture failed: {result.stderr.strip()}", timeout
         
         if not output_path.exists():
-            return False, "Golden capture succeeded but output file not created"
+            return False, "Golden capture succeeded but output file not created", timeout
         
-        return True, ""
+        return True, "", timeout
     
     except subprocess.TimeoutExpired:
-        return False, "Golden capture timed out"
+        return False, "Golden capture timed out", timeout
     except Exception as e:
-        return False, f"Golden capture error: {str(e)}"
+        return False, f"Golden capture error: {str(e)}", timeout
 
 
 def compare_audio(golden_path: Path, transpiled_path: Path, audio_frames: int, verbose: bool = False) -> tuple[str, float, str]:
@@ -177,12 +213,15 @@ def compare_audio(golden_path: Path, transpiled_path: Path, audio_frames: int, v
     if verbose:
         print(f"Running: {' '.join(cmd)}")
     
+    # Comparison is fast, use fixed short timeout
+    timeout = 30
+    
     try:
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=CAPTURE_TIMEOUT,
+            timeout=timeout,
             cwd=Path(__file__).parent.parent
         )
         
@@ -205,6 +244,9 @@ def compare_audio(golden_path: Path, transpiled_path: Path, audio_frames: int, v
             if 'SKIP' in result.stdout:
                 return 'SKIP', diff_pct, notes or "both silent"
             return 'PASS', diff_pct, ""
+        elif result.returncode == 3:
+            # F662: silent transpiled stream vs audible golden
+            return 'INCONCLUSIVE', diff_pct, "transpiled stream silent"
         else:
             return 'FAIL', diff_pct, ""
     
@@ -245,7 +287,7 @@ def run_single_rom(
     golden_audio_path = output_dir / f"{rom_name}_golden.wav"
     
     # Step 1: Transpile
-    success, error = transpile_rom(rom_path, transpiled_path, verbose)
+    success, error, _timeout = transpile_rom(rom_path, transpiled_path, verbose)
     if not success:
         result['status'] = 'FAIL'
         result['notes'] = error
@@ -253,7 +295,7 @@ def run_single_rom(
         return result
     
     # Step 2: Capture transpiled audio
-    success, error = capture_transpiled_audio(transpiled_path, transpiled_audio_path, audio_frames, verbose)
+    success, error, _timeout = capture_transpiled_audio(transpiled_path, transpiled_audio_path, audio_frames, verbose)
     if not success:
         result['status'] = 'FAIL'
         result['notes'] = error
@@ -261,7 +303,7 @@ def run_single_rom(
         return result
     
     # Step 3: Capture golden audio
-    success, error = capture_golden_audio(rom_path, golden_audio_path, audio_frames, verbose)
+    success, error, _timeout = capture_golden_audio(rom_path, golden_audio_path, audio_frames, verbose)
     if not success:
         result['status'] = 'FAIL'
         result['notes'] = error

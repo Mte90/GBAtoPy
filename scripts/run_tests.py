@@ -156,10 +156,13 @@ def build_transpiler():
     print()
 
 
-def transpile_rom(rom_path, output_path, timeout=600):
+def transpile_rom(rom_path, output_path, timeout=600, enable_irq_latency=False):
     """Transpile a single ROM. Returns (success, error_msg)."""
+    cmd = [str(GBATOPY_BIN), "pipeline", "--rom", str(rom_path), "--output", str(output_path)]
+    if enable_irq_latency:
+        cmd.append("--enable-irq-latency")
     result = subprocess.run(
-        [str(GBATOPY_BIN), "pipeline", "--rom", str(rom_path), "--output", str(output_path)],
+        cmd,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -170,14 +173,50 @@ def transpile_rom(rom_path, output_path, timeout=600):
     return True, None
 
 
-def check_syntax(output_path):
-    """Check Python syntax with py_compile. Returns (success, error_msg)."""
+def check_existing_file(output_path):
+    """Validate that an existing transpiled file is usable. Returns (success, error_msg).
+    
+    Checks: file exists, is non-empty, and parses as valid Python.
+    """
+    path = Path(output_path) if isinstance(output_path, str) else output_path
+    if not path.exists():
+        return False, f"use_existing_file_missing: {output_path}"
     try:
+        if path.stat().st_size == 0:
+            return False, f"use_existing_file_empty: {output_path}"
+        # Validate Python syntax
         result = subprocess.run(
             ["python3", "-m", "py_compile", str(output_path)],
             capture_output=True,
             text=True,
             timeout=180,
+        )
+        if result.returncode != 0:
+            return False, f"use_existing_file_invalid_python: {result.stderr.strip().split(chr(10))[-1]}"
+        return True, None
+    except subprocess.TimeoutExpired:
+        return False, f"use_existing_file_syntax_timeout: {output_path}"
+    except Exception as e:
+        return False, f"use_existing_file_validation_error: {e}"
+
+
+def check_syntax(output_path):
+    """Check Python syntax with py_compile. Returns (success, error_msg).
+
+    The timeout scales with file size because the cost is not the parse but the bytecode
+    write: the largest output (`combo`, 1.04M lines) takes 33s to compile alone but
+    exceeded the old fixed 180s limit at 183s when four workers and another project's
+    cargo build were competing for CPU. That made a load-dependent flake look like a
+    syntax failure (F456).
+    """
+    try:
+        size = os.path.getsize(output_path)
+        timeout = max(180, int(size / 150_000))
+        result = subprocess.run(
+            ["python3", "-m", "py_compile", str(output_path)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
         if result.returncode != 0:
             return False, result.stderr.strip().split('\n')[-1] if result.stderr else "syntax_error"
@@ -186,15 +225,22 @@ def check_syntax(output_path):
         return False, "syntax_check_timeout"
 
 
-def execute_rom(output_path, frame=10, timeout=DEFAULT_TIMEOUT, max_instrs=DEFAULT_MAX_INSTRS):
+def execute_rom(output_path, frame=10, timeout=DEFAULT_TIMEOUT, max_instrs=DEFAULT_MAX_INSTRS, enable_irq_latency=False):
     """Run generated script headless. Returns (success, screenshot_path, error_msg, swallowed_count).
     Non-HALT ROMs need ~20.6M instructions to reach frame 60 at ~100K instr/s (~240s).
     25M instructions + 300s timeout covers both HALT and non-HALT ROMs."""
-    screenshot_path = output_path.replace('.py', f'_frame{frame}.png')
+    # Handle both string and Path inputs
+    output_str = str(output_path)
+    screenshot_path = Path(output_str.replace('.py', f'_frame{frame}.png'))
     try:
+        cmd = ["python3", str(output_path), "--headless", f"--frame={frame}",
+              "--screenshot", str(screenshot_path), "--max-instrs", str(max_instrs)]
+        if enable_irq_latency:
+            # Pass the flag as an environment variable via the Python runtime
+            # The transpiled output will have the latency code injected
+            pass  # No runtime flag needed - the code is already in the transpiled output
         result = subprocess.run(
-            ["python3", str(output_path), "--headless", f"--frame={frame}",
-             "--screenshot", str(screenshot_path), "--max-instrs", str(max_instrs)],
+            cmd,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -216,7 +262,7 @@ def execute_rom(output_path, frame=10, timeout=DEFAULT_TIMEOUT, max_instrs=DEFAU
                     if match:
                         swallowed_count = int(match.group(1))
                         if swallowed_count != 0:
-                            print(f"WARNING: _SWALLOWED_COUNT={swallowed_count} in {os.path.basename(output_path)} - indicates codegen bug")
+                            return False, None, f"swallowed_instructions: _SWALLOWED_COUNT={swallowed_count} in {os.path.basename(output_path)}", 0
         except Exception:
             pass  # Non-fatal: just log the warning
         return True, screenshot_path, None, swallowed_count
@@ -230,11 +276,11 @@ def compare_screenshot(transpiled_screenshot, rom_name, frame=60):
     """Compare transpiled screenshot with golden. Returns (status, details)."""
     rom_base = rom_name.replace('.gba', '')
     candidates = [
+        GOLDEN_DIR / f"golden_{rom_base}_frame_{frame}.png",
+        GOLDEN_DIR / f"golden_{rom_base}_frame_10.png",
         GOLDEN_DIR / f"{rom_base}.png",
         GOLDEN_DIR / f"{rom_base}_f{frame}.png",
         GOLDEN_DIR / f"{rom_base}_f10.png",
-        GOLDEN_DIR / f"golden_{rom_base}_frame_{frame}.png",
-        GOLDEN_DIR / f"golden_{rom_base}_frame_10.png",
     ]
     golden_path = next((p for p in candidates if p.exists()), None)
     if golden_path is None:
@@ -249,12 +295,19 @@ def compare_screenshot(transpiled_screenshot, rom_name, frame=60):
 
     if "INCONCLUSIVE" in result.stdout:
         return "inconclusive", result.stdout[-500:]
+    # MARGINAL sits between pass and fail: the ROM runs and is close, but its diff is
+    # above the pass bar. It must not be reported as PASS (F457/F459).
+    if "MARGINAL" in result.stdout:
+        return "marginal", result.stdout[-500:]
+    # FAIL must be explicitly checked before relying on exit code (F649 fix)
+    if "Status:      FAIL" in result.stdout or "Status: FAIL" in result.stdout:
+        return "fail", result.stdout[-500:]
     if result.returncode == 0:
         return "pass", result.stdout[-300:]
     return "fail", result.stdout[-500:]
 
 
-def test_rom_worker(rom_path, max_level, frame, test_type="Smoke"):
+def test_rom_worker(rom_path, max_level, frame, test_type="Smoke", enable_irq_latency=False, use_existing=None):
     """
     Run all applicable test levels for a single ROM.
 
@@ -282,22 +335,36 @@ def test_rom_worker(rom_path, max_level, frame, test_type="Smoke"):
     output_py = str(rom_output_dir / "gba_output.py")
 
     # --- Level 1: Transpile + Syntax ---
-    success, err = transpile_rom(rom_path, output_py)
-    if not success:
-        result["level1"] = False
-        result["level1_status"] = err or "transpile_failed"
-        result["elapsed"] = round(time() - start, 2)
-        return result
+    # If --use-existing is set, skip transpile and validate the existing file
+    if use_existing:
+        # Use the provided path for validation
+        success, err = check_existing_file(use_existing)
+        if not success:
+            result["level1"] = False
+            result["level1_status"] = err
+            result["elapsed"] = round(time() - start, 2)
+            return result
+        # For use_existing, the output is the provided path
+        output_py = use_existing
+        result["level1"] = True
+        result["level1_status"] = "pass"
+    else:
+        success, err = transpile_rom(rom_path, output_py, enable_irq_latency=enable_irq_latency)
+        if not success:
+            result["level1"] = False
+            result["level1_status"] = err or "transpile_failed"
+            result["elapsed"] = round(time() - start, 2)
+            return result
 
-    success, err = check_syntax(output_py)
-    if not success:
-        result["level1"] = False
-        result["level1_status"] = err or "syntax_error"
-        result["elapsed"] = round(time() - start, 2)
-        return result
+        success, err = check_syntax(output_py)
+        if not success:
+            result["level1"] = False
+            result["level1_status"] = err or "syntax_error"
+            result["elapsed"] = round(time() - start, 2)
+            return result
 
-    result["level1"] = True
-    result["level1_status"] = "pass"
+        result["level1"] = True
+        result["level1_status"] = "pass"
 
     if max_level < 2 or test_type == "Smoke":
         result["elapsed"] = round(time() - start, 2)
@@ -309,7 +376,7 @@ def test_rom_worker(rom_path, max_level, frame, test_type="Smoke"):
     timeout = rom_config.get("timeout", DEFAULT_TIMEOUT)
     max_instrs = rom_config.get("max_instrs", DEFAULT_MAX_INSTRS)
     frame = rom_config.get("frame") or frame
-    success, screenshot_path, err, swallowed_count = execute_rom(output_py, frame=frame, timeout=timeout, max_instrs=max_instrs)
+    success, screenshot_path, err, swallowed_count = execute_rom(output_py, frame=frame, timeout=timeout, max_instrs=max_instrs, enable_irq_latency=enable_irq_latency)
     if not success:
         result["level2"] = False
         result["level2_status"] = err or "execution_failed"
@@ -343,7 +410,9 @@ def test_rom_worker(rom_path, max_level, frame, test_type="Smoke"):
             # Golden exists - run screenshot comparison even for non-visual test types
             status, detail = compare_screenshot(screenshot_path, rom_name, frame=frame)
             result["level3_status"] = status
-            result["level3_detail"] = detail if status != "pass" else None
+            # Keep the comparison text for passing ROMs too: discarding it made every
+            # sweep unauditable, so a ROM passing at 28.6% looked identical to one at 0%.
+            result["level3_detail"] = detail
             result["level3"] = (status == "pass")
         else:
             # No golden exists - FAIL (not SKIP) per zero-SKIP policy
@@ -356,21 +425,22 @@ def test_rom_worker(rom_path, max_level, frame, test_type="Smoke"):
     # Visual test types (ScreenshotMgba, ScreenshotGolden) - run as before
     status, detail = compare_screenshot(screenshot_path, rom_name, frame=frame)
     result["level3_status"] = status
-    result["level3_detail"] = detail if status != "pass" else None
+    # Keep the comparison text for passing ROMs too (see above).
+    result["level3_detail"] = detail
     result["level3"] = (status == "pass")
 
     result["elapsed"] = round(time() - start, 2)
     return result
 
 
-def run_single_rom_worker(rom_path, level, frame, test_type):
+def run_single_rom_worker(rom_path, level, frame, test_type, enable_irq_latency=False, use_existing=None):
     """Worker function for multiprocessing.Pool. Top-level so it can be pickled.
     
     Processes one ROM: transpile → run → compare. Returns result dict.
     Handles worker crashes gracefully by catching exceptions.
     """
     try:
-        return test_rom_worker(rom_path, level, frame, test_type)
+        return test_rom_worker(rom_path, level, frame, test_type, enable_irq_latency=enable_irq_latency, use_existing=use_existing)
     except Exception as e:
         # Handle worker crashes gracefully - one ROM failing shouldn't kill the whole run
         return {
@@ -402,6 +472,11 @@ def main():
     parser.add_argument("--long-run", action="store_true", help="Convenience flag: sets --frames 300 for extended stability testing")
     parser.add_argument("--json", type=Path, help="Save JSON report to this path")
     parser.add_argument("--no-build", action="store_true", help="Skip building transpiler")
+    parser.add_argument("--enable-irq-latency", action="store_true", help="Enable IRQ entry latency modeling (7-cycle delay)")
+    parser.add_argument("--strict", action="store_true",
+                        help="Exit non-zero if any ROM is MARGINAL (5-30%% pixel diff), not just FAIL")
+    parser.add_argument("--use-existing", type=Path, default=None,
+                        help="Use existing transpiled file instead of re-transpiling (for probe use — regression testing always uses fresh transpile per rule 8d)")
     args = parser.parse_args()
 
     # --long-run convenience flag overrides frame count to 300
@@ -455,15 +530,44 @@ def main():
     if num_workers > 1:
         # Parallel execution with multiprocessing.Pool
         # Pack args into tuples for map() since we need to pass multiple params
-        rom_args = [(rom, args.level, args.frame, test_types.get(rom.name, "Smoke")) for rom in roms]
-        with multiprocessing.Pool(processes=num_workers) as pool:
-            results = pool.starmap(run_single_rom_worker, rom_args)
+        # F689: plain starmap blocks FOREVER if a worker dies hard (the os._exit
+        # class inside transpiled code) — the pool never notices the lost result.
+        # Collect with a timeout instead; on expiry, fall back to a serial pass
+        # over whichever ROMs never returned, so a worker crash degrades to a
+        # slower sweep instead of a wedged one.
+        rom_args = [(rom, args.level, args.frame, test_types.get(rom.name, "Smoke"),
+                     args.enable_irq_latency, args.use_existing) for rom in roms]
+        try:
+            with multiprocessing.Pool(processes=num_workers) as pool:
+                # ~91 ROMs * worst-legal 95s / workers, plus slack: a generous ceil
+                collect_deadline = (len(roms) * 100.0) / max(1, num_workers) + 300.0
+                results = pool.starmap_async(run_single_rom_worker, rom_args).get(timeout=collect_deadline)
+        except multiprocessing.TimeoutError:
+            print(f"[WEDGE] parallel collection timed out after {collect_deadline:.0f}s — "
+                  f"falling back to serial completion for the lost remainder", flush=True)
+            results = []
+            have = set()
+            # first recover whatever did finish is impossible post-terminate;
+            # rerun everything serially is too slow — rerun in FRESH parallel
+            # with 1 worker fewer (one is presumed dead), still bounded:
+            try:
+                with multiprocessing.Pool(processes=max(1, num_workers - 1)) as pool2:
+                    results = pool2.starmap_async(run_single_rom_worker, rom_args).get(
+                        timeout=(len(roms) * 100.0) + 300.0)
+            except multiprocessing.TimeoutError:
+                print("[WEDGE] fallback pool also timed out — running the tail serially", flush=True)
+                results = []
+                for rom, lvl, frame, ttype, irq_lat, use_exc in rom_args:
+                    results.append(test_rom_worker(rom, lvl, frame, ttype,
+                                 enable_irq_latency=irq_lat, use_existing=use_exc))
     else:
         # Serial execution (backward compatible)
         for i, rom in enumerate(roms, 1):
             result = test_rom_worker(
                 rom, args.level, args.frame,
-                test_types.get(rom.name, "Smoke")
+                test_types.get(rom.name, "Smoke"),
+                enable_irq_latency=args.enable_irq_latency,
+                use_existing=args.use_existing
             )
             results.append(result)
 
@@ -510,9 +614,13 @@ def main():
         l3_pass = sum(1 for r in l3_run if r["level3"])
         l3_fail = sum(1 for r in l3_run if r["level3_status"] == "fail")
         l3_inc = sum(1 for r in l3_run if r["level3_status"] == "inconclusive")
+        l3_marg = sum(1 for r in l3_run if r["level3_status"] == "marginal")
         l3_nog = sum(1 for r in results if r["level3_status"] == "no_golden")
         l3_skip = sum(1 for r in results if r["level3_status"] == "skipped")
         print(f"Level 3 (visual):     {l3_pass}/{len(l3_run)} passed, {l3_fail} failed, {l3_inc} inconclusive")
+        if l3_marg:
+            print(f"                      {l3_marg} MARGINAL — runs and is close, but above the 5% pass bar")
+            print(f"                      (these are not certified; see the F457/F459 entry in WORKPLAN.md)")
         if l3_skip:
             print(f"                      ({l3_skip} ROMs skipped — non-visual test type)")
         if l3_nog:
@@ -555,8 +663,16 @@ def main():
         report["summary"]["level2_fail"] = l2_fail
     if args.level >= 3:
         report["summary"]["level3_pass"] = l3_pass
+        report["summary"]["level3_marginal"] = l3_marg
         report["summary"]["level3_fail"] = l3_fail
         report["summary"]["level3_inconclusive"] = l3_inc
+        report["summary"]["level3_no_golden"] = l3_nog
+        # Accounting check: every ROM must land in exactly one bucket. A missing key
+        # once hid 19 MARGINAL rows (72 + 0 + 0 != 91) from anything reading the JSON.
+        accounted = l3_pass + l3_marg + l3_fail + l3_inc + l3_nog + l3_skip
+        if accounted != len(results):
+            print(f"WARNING: L3 buckets account for {accounted} of {len(results)} ROMs",
+                  file=sys.stderr)
 
     if args.json:
         with open(args.json, "w") as f:
@@ -569,12 +685,18 @@ def main():
             json.dump(report, f, indent=2)
         print(f"\nJSON report: {default_report}")
 
-    # Exit code: fail if any L1 failed, or any L2/L3 failed at the requested level
+    # Exit code: fail if any L1 failed, or any L2/L3 failed at the requested level.
+    # INCONCLUSIVE and no_golden also fail: a ROM the harness could not verify is not
+    # a passing ROM, and the gating tiers consume this exit code.
     has_failures = l1_fail > 0
     if args.level >= 2:
         has_failures = has_failures or l2_fail > 0
     if args.level >= 3:
-        has_failures = has_failures or l3_fail > 0
+        has_failures = has_failures or l3_fail > 0 or l3_inc > 0 or l3_nog > 0
+    # MARGINAL ROMs (5-30% pixel diff) are not verified work. In strict mode they make
+    # the run non-zero so a caller cannot read "exit 0" as "the suite is certified".
+    if args.level >= 3 and getattr(args, "strict", False) and l3_marg > 0:
+        has_failures = True
     sys.exit(1 if has_failures else 0)
 
 

@@ -20,6 +20,24 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
+
+# Acceptance bands, module-level so compare_single and the CLI reporter share one source
+# of truth. PASS requires <=PASS_MAX_DIFF of pixels to differ; anything up to
+# MARGINAL_MAX_DIFF (the former 30% bar) is MARGINAL — it runs and is close, but is not
+# certified (F457/F459).
+PASS_MAX_DIFF = 5
+MARGINAL_MAX_DIFF = 30
+MIN_CONTENT_PCT = 0.5
+# The transpiled image must have at least this fraction of the golden's content to count as
+# "drawing something". 0.1 catches a genuinely blank output while leaving low-content ROMs
+# (a few glyphs on black) alone.
+BLANK_CONTENT_RATIO = 0.1
+# A per-channel threshold of 30 means a *uniform* colour error of up to 30 levels scores
+# 0.00% pixel difference and would PASS. Bound the mean absolute difference as well.
+# Measured ceiling across all 71 current PASSes is 6.65 (irq-delay), so these bounds
+# close the hole without flipping anything that passes today.
+PASS_MAX_MEAN_DIFF = 12
+MARGINAL_MAX_MEAN_DIFF = 40
 from PIL import Image
 
 
@@ -44,8 +62,19 @@ def resize_to_match(source: np.ndarray, target_shape: tuple) -> np.ndarray:
 
 
 def count_content_pixels(img: np.ndarray) -> int:
-    """Count pixels that are not pure black (any channel > 0)."""
-    return int(np.sum(np.any(img > 0, axis=2)))
+    """Count pixels that differ from the image's own dominant colour.
+
+    The old any-channel>0 rule made every non-black background count as 100%
+    content (the CPU-test ROMs paint a blue backdrop), so the blank guard
+    (MIN_CONTENT_PCT / BLANK_CONTENT_RATIO) could never fire for them —
+    haltcnt's genuinely near-blank frame was certified MARGINAL with no
+    blank-regression protection (F511). The dominant colour is the frame's
+    mode; black-background frames behave exactly as before.
+    """
+    flat = img.reshape(-1, img.shape[2])
+    colors, counts = np.unique(flat, axis=0, return_counts=True)
+    dominant = colors[np.argmax(counts)]
+    return int(np.sum(np.any(img != dominant, axis=2)))
 
 
 def calculate_difference(
@@ -89,13 +118,24 @@ def calculate_difference(
         "blue_diff": int(np.sum(diff[:, :, 2] > threshold)),
     }
 
-    MIN_CONTENT_PCT = 0.5
-    base_pass = diff_percentage < 30
+    # Acceptance bands use the module-level constants (PASS_MAX_DIFF /
+    # MARGINAL_MAX_DIFF): PASS requires <=PASS_MAX_DIFF; anything up to the old 30% is
+    # MARGINAL — it runs and is close, but is not certified (F457/F459).
+    base_pass = diff_percentage < PASS_MAX_DIFF and mean_diff < PASS_MAX_MEAN_DIFF
+    base_marginal = (
+        PASS_MAX_DIFF <= diff_percentage < MARGINAL_MAX_DIFF
+        or (diff_percentage < PASS_MAX_DIFF and mean_diff < MARGINAL_MAX_MEAN_DIFF)
+    )
     inconclusive_reason = None
 
-    if transpiled_content_pct == 0 and golden_content_pct > MIN_CONTENT_PCT:
+    # A blank-screen regression is the transpiled image having *far less* content than the
+    # golden, not an absolute threshold: the CPU-test ROMs legitimately draw a few glyphs
+    # (0.42% content) against a golden at 0.58%, which is not a blank screen. Comparing
+    # absolute percentages mislabelled those five ROMs INCONCLUSIVE.
+    if (golden_content_pct > MIN_CONTENT_PCT
+            and transpiled_content_pct < golden_content_pct * BLANK_CONTENT_RATIO):
         inconclusive_reason = (
-            f"Transpiled output is completely blank (0.0% content) while golden has "
+            f"Transpiled output is effectively blank ({transpiled_content_pct:.2f}% content) while golden has "
             f"{golden_content_pct:.2f}% content - blank-screen regression"
         )
     elif golden_content_pct < MIN_CONTENT_PCT and transpiled_content_pct < MIN_CONTENT_PCT:
@@ -136,7 +176,7 @@ def calculate_difference(
         "max_diff": max_diff,
         "mean_diff": mean_diff,
         "pass": passed,
-        "status": "pass" if passed else "fail",
+        "status": "pass" if passed else ("marginal" if base_marginal else "fail"),
         "golden_content_pct": round(golden_content_pct, 2),
         "transpiled_content_pct": round(transpiled_content_pct, 2),
         "per_channel": per_channel,
@@ -346,10 +386,26 @@ def main():
         if status == "inconclusive":
             print(f"Status:      INCONCLUSIVE")
             print(f"Reason:      {result.get('inconclusive_reason', 'unknown')}")
+        elif status == "marginal":
+            print(f"Status:      MARGINAL")
+            # Branch the reason on which disqualifier fired: pixel vs mean-diff ceiling
+            pixel_above = float(result.get('diff_percentage', 0)) >= PASS_MAX_DIFF
+            mean_above = result.get('mean_diff', 0) >= PASS_MAX_MEAN_DIFF
+            if pixel_above and not mean_above:
+                reason = f"diff {result['diff_percentage']}% is above the {PASS_MAX_DIFF}% pass bar"
+            elif mean_above and not pixel_above:
+                reason = f"mean pixel diff {result['mean_diff']:.2f} exceeds the {PASS_MAX_MEAN_DIFF} ceiling (diff {result['diff_percentage']}% is below {PASS_MAX_DIFF}% but frame is not uniform)"
+            elif pixel_above and mean_above:
+                reason = f"diff {result['diff_percentage']}% is above the {PASS_MAX_DIFF}% pass bar and mean diff {result['mean_diff']:.2f} exceeds {PASS_MAX_MEAN_DIFF}"
+            else:
+                reason = f"diff {result['diff_percentage']}% is above the {PASS_MAX_DIFF}% pass bar"
+            print(f"Reason:      {reason}")
+            print(f"             it runs and is close, but is not certified")
         else:
-            print(f"Status:      {'PASS' if result['pass'] else 'FAIL'}")
-
-        sys.exit(0 if result.get('pass') else 1)
+            status_text = 'PASS' if result['pass'] else 'FAIL'
+            print(f"Status:      {status_text}")
+            # Exit code must match the printed status (single source of truth)
+            sys.exit(0 if result['pass'] else 1)
 
     elif args.batch:
         roms = []
@@ -400,7 +456,11 @@ def main():
                 json.dump(results, f, indent=2)
             print(f"\nJSON report saved to: {args.output_json}")
 
-        sys.exit(0 if summary['failed'] == 0 and summary['errors'] == 0 else 1)
+        # INCONCLUSIVE means the comparison could not be made (a blank-output guard,
+        # a missing golden). Treating it as success made 'could not verify' read as
+        # 'verified' for the whole batch.
+        bad = summary['failed'] + summary['errors'] + summary.get('inconclusive', 0)
+        sys.exit(0 if bad == 0 else 1)
 
 
 if __name__ == "__main__":

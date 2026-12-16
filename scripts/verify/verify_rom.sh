@@ -10,7 +10,10 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 MGBA_PATH="${PROJECT_ROOT}/mgba/build/sdl/mgba"
 SCREENSHOT_LUA="${PROJECT_ROOT}/scripts/screenshot/screenshot.lua"
 GOLDEN_DIR="${PROJECT_ROOT}/test-reports/goldens"
-THRESHOLD_PCT=30
+# The suite's PASS bar: <=5% of pixels differ (compare_screenshots.py PASS_MAX_DIFF).
+# This script called <=30% a pass, so a 28% ROM that run_tests.py now labels MARGINAL
+# was reported PASS here — the same disagreement that let the old bar hide 19 ROMs.
+THRESHOLD_PCT=5
 FRAME_COUNT=60
 NO_GOLDEN=false
 HELP=false
@@ -193,7 +196,9 @@ if [[ ! "${VALIDATE_OUTPUT}" =~ ^VALID: ]]; then
     echo "=========================================="
     echo "The golden screenshot appears to be an mGBA segfault artifact."
     echo "Regenerate with: python3 scripts/generate_goldens.py --rom ${ROM_BASENAME}"
-    exit 0  # SKIP with exit 0, but clearly marked
+    # "Could not verify" must not read as "verified": exit 2 is distinct from PASS (0)
+    # and FAIL (1) so a caller cannot treat an unusable golden as success.
+    exit 2
 fi
 echo "✓ Golden validated"
 echo ""
@@ -209,11 +214,17 @@ COMPARE_OUTPUT=$(python3 scripts/verify/compare_screenshots.py \
 echo "${COMPARE_OUTPUT}"
 
 # Parse diff percentage from output (assumes format like "Difference: X.X%")
-DIFF_PCT=$(echo "${COMPARE_OUTPUT}" | grep -oP '\d+\.?\d*(?=%)' | head -1 || echo "0")
-
-if [[ -z "${DIFF_PCT}" ]]; then
-    DIFF_PCT="0"
+# Fail closed: if compare_screenshots.py errored (exit non-zero) or output has no %, the gate fails.
+if ! echo "${COMPARE_OUTPUT}" | grep -qP '\d+\.?\d*%'; then
+    echo "Error: Could not parse difference percentage from compare_screenshots.py output" >&2
+    echo "This usually means the comparison failed or returned an error." >&2
+    echo "==========================================" >&2
+    echo "FAIL: ${ROM_BASENAME} — comparison error" >&2
+    echo "==========================================" >&2
+    exit 1
 fi
+
+DIFF_PCT=$(echo "${COMPARE_OUTPUT}" | grep -oP '\d+\.?\d*(?=%)' | head -1)
 
 # Check threshold
 DIFF_INT=${DIFF_PCT%.*}  # Integer part for comparison

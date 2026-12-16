@@ -382,7 +382,7 @@ fi
 # 27. agbrs/agb (Rust GBA framework examples - codegen stress test)
 # 30+ examples testing affine transforms, DMA effects, sprites, audio, saving.
 # License: MPL-2.0
-echo -e "\n${GREEN}[27/27] agbrs/agb examples (Rust framework)${NC}"
+echo -e "\n${GREEN}[27/29] agbrs/agb examples (Rust framework)${NC}"
 if [ -d "$SOURCES_DIR/agb-examples" ] && [ "$(ls -A $SOURCES_DIR/agb-examples 2>/dev/null)" ]; then
     echo -e "  ${GREEN}Already exists, skipping${NC}"
 else
@@ -396,6 +396,48 @@ else
             echo -e "  ${RED}Extraction failed${NC}"
         fi
         rm -f /tmp/agb-examples.zip
+    else
+        echo -e "  ${RED}Download failed${NC}"
+    fi
+fi
+
+# 28. mode1-rotation-jubei (PD - Mode 1 affine rotation demo)
+# Public domain test ROM for Mode 1 affine background rendering.
+# License: Public Domain
+echo -e "\n${GREEN}[28/29] mode1-rotation-jubei (PD)${NC}"
+if [ -f "$ROMS_DIR/mode1-rotation-jubei.gba" ]; then
+    echo -e "  ${GREEN}Already exists, skipping${NC}"
+else
+    if curl -L -o "$ROMS_DIR/mode1-rotation-jubei.gba" \
+        "https://nesninja.com/downloadsgba/Mode%201%20Background%20Rotation%20Demo%20by%20Jubei%20%28PD%29.gba" 2>&1 | tail -1; then
+        # Verify GBA header (should be 0xEA00002E little-endian)
+        HEADER=$(xxd -l 2 -p "$ROMS_DIR/mode1-rotation-jubei.gba" 2>/dev/null || echo "")
+        if [ "$HEADER" = "2e0000ea" ]; then
+            echo -e "  ${GREEN}Downloaded mode1-rotation-jubei.gba (header verified)${NC}"
+        else
+            echo -e "  ${RED}Warning: Invalid GBA header, file may be corrupted${NC}"
+        fi
+    else
+        echo -e "  ${RED}Download failed${NC}"
+    fi
+fi
+
+# 29. tonc-bm-modes (PD - TONC bitmap modes demo)
+# Public domain test ROM for bitmap modes 3/4/5 rendering.
+# License: Public Domain
+echo -e "\n${GREEN}[29/29] tonc-bm-modes (PD)${NC}"
+if [ -f "$ROMS_DIR/tonc-bm-modes.gba" ]; then
+    echo -e "  ${GREEN}Already exists, skipping${NC}"
+else
+    if curl -L -o "$ROMS_DIR/tonc-bm-modes.gba" \
+        "https://nesninja.com/downloadsgba/TONC%20Tutorial%20v1.3%20WIP%20-%20bm_modes%20%28PD%29.gba" 2>&1 | tail -1; then
+        # Verify GBA header (should be 0xEA00002E little-endian)
+        HEADER=$(xxd -l 2 -p "$ROMS_DIR/tonc-bm-modes.gba" 2>/dev/null || echo "")
+        if [ "$HEADER" = "2e0000ea" ]; then
+            echo -e "  ${GREEN}Downloaded tonc-bm-modes.gba (header verified)${NC}"
+        else
+            echo -e "  ${RED}Warning: Invalid GBA header, file may be corrupted${NC}"
+        fi
     else
         echo -e "  ${RED}Download failed${NC}"
     fi
@@ -436,3 +478,271 @@ echo "ROMs: $ROMS_DIR"
 echo "Sources: $SOURCES_DIR"
 echo ""
 echo "${GREEN}Done.${NC}"
+# 30. jsmolka/gba-tests - Flash/SRAM save tests (MIT)
+# Tests flash/sram save initialization and verification.
+# License: MIT
+echo -e "\n${GREEN}[30/31] jsmolka/gba-tests (flash/sram saves)${NC}"
+# Individual downloads for specific save tests
+for rom in js molka-flash128 js molka-flash64 js molka-sram; do
+    if [ -f "$ROMS_DIR/${rom}.gba" ]; then
+        echo -e "  ${GREEN}Already exists, skipping${NC}"
+    else
+        case "$rom" in
+            jsmolka-flash128)
+                url="https://raw.githubusercontent.com/jsmolka/gba-tests/a7113b67e63f83a9b321696ddd7042ccfad6c881/save/flash128.gba"
+                ;;
+            jsmolka-flash64)
+                url="https://raw.githubusercontent.com/jsmolka/gba-tests/a7113b67e63f83a9b321696ddd7042ccfad6c881/save/flash64.gba"
+                ;;
+            jsmolka-sram)
+                url="https://raw.githubusercontent.com/jsmolka/gba-tests/a7113b67e63f83a9b321696ddd7042ccfad6c881/save/sram.gba"
+                ;;
+        esac
+        if curl -L -o "$ROMS_DIR/${rom}.gba" "$url" 2>&1 | tail -1; then
+            # Verify GBA header
+            HEADER=$(xxd -l 2 -p "$ROMS_DIR/${rom}.gba" 2>/dev/null || echo "")
+            if [ "$HEADER" = "2e0000ea" ]; then
+                echo -e "  ${GREEN}Downloaded ${rom}.gba (header verified)${NC}"
+            else
+                echo -e "  ${RED}Warning: Invalid GBA header for ${rom}.gba${NC}"
+            fi
+        else
+            echo -e "  ${RED}Download failed for ${rom}.gba${NC}"
+        fi
+    fi
+done
+
+# 31. nba-emu/hw-test - DMA/IRQ tests (BSD-3)
+# Tests hardware subsystems: DMA latch, IRQ latency.
+# License: BSD-3
+echo -e "\n${GREEN}[31/31] nba-emu/hw-test (dma/irq)${NC}"
+for rom in hwtest-dma-latch hwtest-irq-delay; do
+    if [ -f "$ROMS_DIR/${rom}.gba" ]; then
+        echo -e "  ${GREEN}Already exists, skipping${NC}"
+    else
+        case "$rom" in
+            hwtest-timer-reload)
+                url="https://raw.githubusercontent.com/nba-emu/hw-test/3932a0e54dbb5d94b84798d2d5e462e080b95599/timer/reload/reload.gba"
+                ;;
+            hwtest-dma-latch)
+                url="https://raw.githubusercontent.com/nba-emu/hw-test/3932a0e54dbb5d94b84798d2d5e462e080b95599/dma/latch/latch.gba"
+                ;;
+            hwtest-irq-delay)
+                url="https://raw.githubusercontent.com/nba-emu/hw-test/3932a0e54dbb5d94b84798d2d5e462e080b95599/irq/irq-delay/irq-delay.gba"
+                ;;
+        esac
+        if curl -L -o "$ROMS_DIR/${rom}.gba" "$url" 2>&1 | tail -1; then
+            HEADER=$(xxd -l 2 -p "$ROMS_DIR/${rom}.gba" 2>/dev/null || echo "")
+            if [ "$HEADER" = "2e0000ea" ]; then
+                echo -e "  ${GREEN}Downloaded ${rom}.gba (header verified)${NC}"
+            else
+                echo -e "  ${RED}Warning: Invalid GBA header for ${rom}.gba${NC}"
+            fi
+        else
+            echo -e "  ${RED}Download failed for ${rom}.gba${NC}"
+        fi
+    fi
+done
+
+# 32. destoer/gba_tests - DMA priority test (MIT)
+# Tests DMA channel priority handling.
+# License: MIT
+echo -e "\n${GREEN}[32/32] destoer/gba_tests (dma priority)${NC}"
+if [ -f "$ROMS_DIR/destoer-dma-priority.gba" ]; then
+    echo -e "  ${GREEN}Already exists, skipping${NC}"
+else
+    if curl -L -o "$ROMS_DIR/destoer-dma-priority.gba" \
+        "https://raw.githubusercontent.com/destoer/gba_tests/d714cda49375b84183f8437b35848adb80c19562/dma_priority/dma_priority.gba" 2>&1 | tail -1; then
+        HEADER=$(xxd -l 2 -p "$ROMS_DIR/destoer-dma-priority.gba" 2>/dev/null || echo "")
+        if [ "$HEADER" = "2e0000ea" ]; then
+            echo -e "  ${GREEN}Downloaded destoer-dma-priority.gba (header verified)${NC}"
+        else
+            echo -e "  ${RED}Warning: Invalid GBA header${NC}"
+        fi
+    else
+        echo -e "  ${RED}Download failed${NC}"
+    fi
+fi
+
+# 33. afska/gba-link-connection - Link cable demos (MIT v8.0.5)
+# Interactive link cable demos: SPI, UART, Raw Cable.
+# License: MIT
+echo -e "\n${GREEN}[33/33] afska/gba-link-connection (link demos v8.0.5)${NC}"
+for rom in linkspi-demo linkuart-demo linkrawcable-demo; do
+    if [ -f "$ROMS_DIR/${rom}.gba" ]; then
+        echo -e "  ${GREEN}Already exists, skipping${NC}"
+    else
+        case "$rom" in
+            linkspi-demo)
+                url="https://github.com/afska/gba-link-connection/releases/download/v8.0.5/LinkSPI_demo.gba"
+                ;;
+            linkuart-demo)
+                url="https://github.com/afska/gba-link-connection/releases/download/v8.0.5/LinkUART_demo.gba"
+                ;;
+            linkrawcable-demo)
+                url="https://github.com/afska/gba-link-connection/releases/download/v8.0.5/LinkRawCable_demo.gba"
+                ;;
+        esac
+        if curl -L -o "$ROMS_DIR/${rom}.gba" "$url" 2>&1 | tail -1; then
+            HEADER=$(xxd -l 2 -p "$ROMS_DIR/${rom}.gba" 2>/dev/null || echo "")
+            if [ "$HEADER" = "2e0000ea" ]; then
+                echo -e "  ${GREEN}Downloaded ${rom}.gba (header verified)${NC}"
+            else
+                echo -e "  ${RED}Warning: Invalid GBA header for ${rom}.gba${NC}"
+            fi
+        else
+            echo -e "  ${RED}Download failed for ${rom}.gba${NC}"
+        fi
+    fi
+done
+
+# 34. 3DSage/GBA_Mode_5_Starter - Mode 5 tests (MIT)
+# Tests PPU Mode 5 rendering. Note: logo field is ZERO (not Nintendo logo).
+# License: MIT
+echo -e "\n${GREEN}[34/34] 3DSage/GBA_Mode_5_Starter (mode 5)${NC}"
+for rom in mode5-3dsage-starter mode5-3dsage-game; do
+    if [ -f "$ROMS_DIR/${rom}.gba" ]; then
+        echo -e "  ${GREEN}Already exists, skipping${NC}"
+    else
+        case "$rom" in
+            mode5-3dsage-starter)
+                url="https://raw.githubusercontent.com/3DSage/GBA_Mode_5_Starter/075694bcf5adbdfdf29a827a8cbe1330aa8a2824/1_3DSage_mode5_starter/main.gba"
+                ;;
+            mode5-3dsage-game)
+                url="https://raw.githubusercontent.com/3DSage/GBA_Mode_5_Starter/075694bcf5adbdfdf29a827a8cbe1330aa8a2824/2_3DSage_mode5_game/main.gba"
+                ;;
+        esac
+        if curl -L -o "$ROMS_DIR/${rom}.gba" "$url" 2>&1 | tail -1; then
+            HEADER=$(xxd -l 2 -p "$ROMS_DIR/${rom}.gba" 2>/dev/null || echo "")
+            if [ "$HEADER" = "2e0000ea" ]; then
+                echo -e "  ${GREEN}Downloaded ${rom}.gba (header verified)${NC}"
+            else
+                echo -e "  ${RED}Warning: Invalid GBA header for ${rom}.gba${NC}"
+            fi
+        else
+            echo -e "  ${RED}Download failed for ${rom}.gba${NC}"
+        fi
+    fi
+done
+# 35. AYCEdemo/compofiller-advance - Mode 1 affine demo (MIT)
+# Complex demo: Mode 1 affine rotation + DMA + interrupt + audio.
+# Two variants: standard and party version.
+# License: MIT
+echo -e "\n${GREEN}[35/35] AYCEdemo/compofiller-advance (mode 1 affine)${NC}"
+for rom in compofiller-advance compofiller-party; do
+    if [ -f "$ROMS_DIR/${rom}.gba" ]; then
+        echo -e "  ${GREEN}Already exists, skipping${NC}"
+    else
+        case "$rom" in
+            compofiller-advance)
+                url="https://github.com/AYCEdemo/compofiller-advance/releases/download/1.0/compofiller-advance.gba"
+                ;;
+            compofiller-party)
+                url="https://github.com/AYCEdemo/compofiller-advance/releases/download/1.0/compofiller-advance-party-version.gba"
+                ;;
+        esac
+        if curl -L -o "$ROMS_DIR/${rom}.gba" "$url" 2>&1 | tail -1; then
+            HEADER=$(xxd -l 2 -p "$ROMS_DIR/${rom}.gba" 2>/dev/null || echo "")
+            if [ "$HEADER" = "2e0000ea" ]; then
+                echo -e "  ${GREEN}Downloaded ${rom}.gba (header verified)${NC}"
+            else
+                echo -e "  ${RED}Warning: Invalid GBA header for ${rom}.gba${NC}"
+            fi
+        else
+            echo -e "  ${RED}Download failed for ${rom}.gba${NC}"
+        fi
+    fi
+done
+
+# 36. mGBA official test suite (MIT)
+# Official mGBA test ROM suite - interactive menu ROM for testing clock model,
+# IRQ timing, DMA, and other subsystems. Captures boot/menu screen at frame 60.
+# License: MIT
+echo -e "\n${GREEN}[36/36] mGBA official test suite${NC}"
+if [ -f "$ROMS_DIR/mgba-suite.gba" ]; then
+    echo -e "  ${GREEN}Already exists, skipping${NC}"
+else
+    if curl -L -o /tmp/mgba-suite.zip "https://s3.amazonaws.com/mgba/suite-latest.zip" 2>&1 | tail -1; then
+        if unzip -q -o /tmp/mgba-suite.zip -d /tmp/mgba-suite-extract 2>/dev/null; then
+            if [ -f "/tmp/mgba-suite-extract/suite.gba" ]; then
+                cp "/tmp/mgba-suite-extract/suite.gba" "$ROMS_DIR/mgba-suite.gba"
+                echo -e "  ${GREEN}Downloaded mgba-suite.gba (extracted from suite)${NC}"
+            else
+                echo -e "  ${RED}Warning: suite.gba not found in archive${NC}"
+            fi
+        else
+            echo -e "  ${RED}Extraction failed${NC}"
+        fi
+        rm -rf /tmp/mgba-suite-extract /tmp/mgba-suite.zip
+    else
+        echo -e "  ${RED}Download failed${NC}"
+    fi
+fi
+
+# 37. Aditya-1304/Lycan (MIT guest assembly diagnostics)
+# Original MIT guest assembly test suite - custom assembly diagnostics
+# Tests: EEPROM, RTC, SRAM, APU channels, PPU modes, windows, sprites, counters
+# License: MIT
+# Note: These ROMs use custom assembly without BIOS headers (cartridge-direct-arm)
+#       The transpiler handles them correctly, but mGBA cannot run them directly
+echo -e "\n${GREEN}[37/37] Aditya-1304/Lycan (MIT diagnostics)${NC}"
+
+# Create Lycan diagnostics directory
+mkdir -p "$SOURCES_DIR/lycan"
+
+# Download and list all diagnostics ROMs
+DIAGNOSTICS_ROMS=(
+    "affine-mode-1"
+    "affine-mode-2"
+    "affine-mode-3"
+    "affine-mode-4"
+    "affine-mode-5"
+    "affine-object"
+    "affine-object-degenerate"
+    "blend"
+    "buttons"
+    "calculations"
+    "cartridge"
+    "copy"
+    "counter"
+    "dma"
+    "eeprom512-score"
+    "eeprom8k-score"
+    "flash-banked-score"
+    "flash-score"
+    "irq-sprites"
+    "keypad-and"
+    "keypad-or"
+    "noise"
+    "palette"
+    "pcm"
+    "pixels"
+    "pulse"
+    "raster"
+    "rtc"
+    "sram"
+    "tiled"
+    "vblank"
+    "wave"
+    "window"
+)
+
+for diag in "${DIAGNOSTICS_ROMS[@]}"; do
+    if [ -f "$ROMS_DIR/lycan-${diag}.gba" ]; then
+        echo -e "  ${GREEN}Already exists, skipping${NC}"
+    else
+        url="https://raw.githubusercontent.com/Aditya-1304/Lycan/main/fixtures/diagnostics/${diag}.gba"
+        if curl -L -o "/tmp/lycan-${diag}.gba" "$url" 2>&1 | tail -1; then
+            if [ -f "/tmp/lycan-${diag}.gba" ]; then
+                cp "/tmp/lycan-${diag}.gba" "$ROMS_DIR/lycan-${diag}.gba"
+                echo -e "  ${GREEN}Downloaded: $(basename ${diag}.gba)${NC}"
+            fi
+        else
+            echo -e "  ${RED}Download failed: ${diag}${NC}"
+        fi
+        rm -f "/tmp/lycan-${diag}.gba"
+    fi
+done
+
+echo -e "\n${GREEN}=== Download Complete ===${NC}"
+echo -e "Total ROMs in $ROMS_DIR: $(ls -1 $ROMS_DIR/*.gba 2>/dev/null | wc -l)"

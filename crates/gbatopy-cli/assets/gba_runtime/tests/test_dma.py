@@ -451,9 +451,9 @@ def test_special_arms_from_incoming_control():
     memory.write_u32(base + 4, 0x03000000)
     memory.write_u32(base + 8, (0b11 << 28) | (1 << 31))  # count=1, control: SPECIAL(bits 29:28)+ENABLE
     ch = dma.get_channel(3)
-    assert ch.pending is False
+    assert ch.pending_arming is False
     ch.read_from_memory()
-    assert ch.pending is True, "single-store enable with timing=3 must arm pending"
+    assert ch.pending_arming is True, "single-store enable with timing=3 must arm pending_arming"
     assert ch.is_special() and ch.enabled
     print("✓ test_special_arms_from_incoming_control passed")
 
@@ -486,7 +486,7 @@ def test_timer_overflow_does_not_fire_dma():
     memory.write_u32(base + 8, (0b11 << 28) | (1 << 31))  # SPECIAL+ENABLE, count=1
     ch = dma.get_channel(1)
     ch.read_from_memory()
-    assert ch.pending is True and ch.enabled
+    assert ch.pending_arming is True and ch.enabled
 
     timers = __import__("timers").Timers()
     timers.attach_dma(dma)
@@ -494,7 +494,7 @@ def test_timer_overflow_does_not_fire_dma():
     timers.set_timer(0, 0xFFFE)
     timers.step(4)  # exceeds the count -> overflow
     assert memory.read_u32(0x03007F00) == 0, "timer overflow must not fire special DMA"
-    assert ch.pending is True
+    assert ch.pending_arming is True
     print("✓ test_timer_overflow_does_not_fire_dma passed")
 
 

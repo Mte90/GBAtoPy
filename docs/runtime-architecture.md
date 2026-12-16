@@ -915,6 +915,74 @@ PC = 0x08000008 → idx = 2
 
 ---
 
+## Affine Internal Reference-Point Model (F744B Context)
+
+**Source:** TONC ch12 affbg.md:323-330 (GBATEK quote) + F744B fix spec. Reference: `/tmp/gbatopy/toncsly/tonc_affbg.md:323-330` + `/tmp/gbatopy/toncsly/MATERIAL.md`.
+
+**What the hardware does**:
+
+1. Every **vblank**: internal registers ← BGxX/BGyY ("specifying the origin of the first scanline").
+2. **After each scanline**: internal registers += (PB, PD).
+3. **Write outside vblank**: "does immediately copy the new value to the corresponding internal register" — the new value specifies the origin of the **current** scanline, not the topmost.
+4. Edge case: writing BGxY during HBlank "things might not go as expected." (tonc affbg.md:330).
+
+**What our ppu.py does today**:
+
+- `ppu.py:1386-1411`: computes per-pixel directly from `bg2_x/bg2_y` (the live registers) — **no internal stepping**.
+- `ppu.py:910-923`: copy-through on write (updates `bg2_x/bg2_y` on register write) — equivalent for the no-auto-step case.
+- `ppu.py:656, 2095`: per-scanline HBlank-DMA snapshots (BG2PA/PB/PC/PD/X/Y captured before DMA fires) — partial cover for mid-frame DMA updates.
+
+**The gap**:
+
+- No internal stepping → ROMs that write BG2X once per frame and rely on the auto-step (PB/PD increment per scanline) will **drift**. ROMs that rewrite BG2X via HDMA every line work (our snapshots capture the updated value).
+- This is the F744B structural gap: our code re-reads registers per line, but the hardware maintains internal state that auto-steeps.
+
+**Spec for the fix**:
+
+Implement internal registers that:
+1. Latch BGxX/BGxY at vblank (`reload_reference_points`-style).
+2. Increment by PB/PD after each scanline (`step_reference_points`-style).
+3. Copy-through on write (immediate update of current scanline origin).
+
+---
+
+## DMA Fire Sites (Our Model vs TONC Trigger Semantics)
+
+**Source:** Our fire sites: `ppu.py:2149-2160` (hblank_fire, visible-only), `ppu.py:2196` (vblank_fire), `dma.py:517-531` (custom_fire), `dma.py:533-556` (fifo_a/b_empty_fire). TONC trigger model: tonc_dma.md:136-146.
+
+**Our fire sites**:
+
+1. **`hblank_fire`** (`ppu.py:2149-2160`):
+   - Fires at line-end (after HBlank period).
+   - Visible-only: `hblank_fire()` only when `vcount < 160` (visible scanlines).
+   - Calls `_do_transfer()` (full-count burst) — matches tonc "all N copies at trigger."
+   - Matches mGBA `video.c:217`.
+
+2. **`vblank_fire`** (`ppu.py:2196`):
+   - Fires at vblank start.
+   - Calls `_do_transfer()` (full-count burst).
+
+3. **`custom_fire`** (`dma.py:517-531`):
+   - Channel 3 special mode.
+   - VCOUNT 2-162, 1 unit/event.
+
+4. **`fifo_a/b_empty_fire`** (`dma.py:533-556`):
+   - DMA1/2 FIFO refill when empty.
+   - TONC special mode (dma.md:104-108): DMA1/2 refill FIFO when empty; DMA3 per-render-line with 2-line delay.
+
+**TONC cross-reference**:
+
+- **Disabled-does-nothing**: "as long as the channel is not enabled (REG_DMAxCNT{1f} is cleared), that channel won't do squat" (tonc_dma.md:136).
+- **All-N-at-trigger**: "DMA will do all N copies and then shut itself off" (tonc_dma.md:136).
+- **Repeat re-trigger**: "keep doing the copies at the right time until you disable" (tonc_dma.md:136).
+- **HDMA visible-only**: "HDMA only occurs on the *visible* HBlanks, not the ones in the VBlank" (tonc_dma.md:400).
+- **Startup delay**: tonc "2 cycles before it'll set in"; ours 3-cycle (mGBA-licensed).
+- **Per-unit stall**: tonc "DMA ... stops the CPU"; ours 9 cycles/unit (ROM) / 6 (RAM).
+
+**Note:** Our model is a superset of tonc/Sly — we add startup delay, per-unit stall, cross-scanline metering that tonc omits.
+
+---
+
 **Document Version**: 1.2  
 **Last Updated**: 2026-11-04  
 **Maintained By**: GBAtoPy Core Team
@@ -922,6 +990,7 @@ PC = 0x08000008 → idx = 2
 **Changelog**:
 - v1.2 (2026-11-04): Added Section 7 documenting 9 supporting runtime modules: rom.py, rtc.py, serial.py, save_state.py, hooks.py, exceptions.py, numba.py, oracle_assets.py, assets.py. Updated version and changelog.
 - v1.1 (2026-07-30): Added Section 2 documenting PPU scanline architecture, affine parameter snapshots, fallback interpreter contract, instruction-counted main loop, and DMA single-unit semantics. Updated Section 1.4 to clarify that memory reads/writes do not advance scanlines. Renumbered subsequent sections.
+- v1.3 (2026-12-16): Added "Affine Internal Reference-Point Model (F744B Context)" section documenting the vblank latch + per-scanline step semantics; added "DMA Fire Sites" section cross-referencing tonc trigger semantics.
 
 ---
 

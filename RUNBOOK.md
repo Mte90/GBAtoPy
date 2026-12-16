@@ -13,7 +13,7 @@ Must produce 0 errors, 0 warnings.
 
 **Runtime .py files** (`crates/gbatopy-cli/assets/gba_runtime/*.py` — ppu.py, arm7tdmi.py, input.py, memory.py, cpu.py, bios.py, dma.py, timers.py, apu.py, etc.) are **read from disk at transpile time** (see `codegen/mod.rs:55-103`). Changes take effect immediately — **no `cargo build` needed**.
 
-**Template .py files** (`crates/gbatopy-cli/assets/templates/game_loop.py`, `deliver_irq_body.py`) are **embedded via `include_str!`** in the Rust binary. Changes require `cargo build` to take effect.
+**Template .py files** (`crates/gbatopy-cli/assets/templates/game_loop.py`, `deliver_irq_body.py`) are **embedded via `include_str!`** in the Rust binary. Changes require `cargo build` to take effect. **Before trusting any canary after a template change, verify the binary mtime is newer than the template's** (`ls -la --time-style=full-iso target/release/gbatopy-cli crates/gbatopy-cli/assets/templates/`) — a canary run against a stale binary proves nothing about your edit (retro 8.15; this catch repeated in the F672/F600h arcs).
 
 **Rust source** (`.rs` files) always requires `cargo build`.
 

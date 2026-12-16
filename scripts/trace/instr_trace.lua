@@ -1,6 +1,17 @@
 -- mGBA Lua script: per-instruction register trace
 -- Output format matches transpiler headless mode exactly
 -- Usage: SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy LD_LIBRARY_PATH=... mgba -S instr_trace.lua rom.gba
+--
+-- This script traces from frame 0 by stepping through instructions.
+-- The frame callback fires at the end of each frame, so we step through
+-- instructions starting from frame 0 to capture early execution.
+--
+-- Environment variables:
+--   GBATOPY_TRACE_OUT    — output file path (default: /tmp/mgba_trace.txt)
+--   GBATOPY_TRACE_N      — max instructions to trace (default: 100000)
+--
+-- Output format (byte-compatible with transpiler --pc-trace):
+--   PC=0xXXXXXXXX R0=XXXXXXXX R1=XXXXXXXX ... mode=0xX i=X t=X
 
 local trace_file = os.getenv("GBATOPY_TRACE_OUT") or "/tmp/mgba_trace.txt"
 local trace_n_env = os.getenv("GBATOPY_TRACE_N")
@@ -12,13 +23,13 @@ if not file then
     return
 end
 
-print("Starting mGBA instruction trace...")
+print("Starting mGBA instruction trace from frame 0...")
 print("Output: " .. trace_file)
 print("Instructions: " .. trace_n)
 
 local traced = 0
-local in_rom = false
-local bios_stepped = 0
+local trace_complete = false
+local in_first_frame = true
 
 local function format_trace_line(pc, r0, r1, r2, r3, r8, r9, r10, r12, lr, sp, cpsr)
     local mode = cpsr & 0x1F
@@ -29,28 +40,13 @@ local function format_trace_line(pc, r0, r1, r2, r3, r8, r9, r10, r12, lr, sp, c
 end
 
 local function on_frame()
-    if traced >= trace_n then
-        file:flush()
-        file:close()
-        print("Trace complete: " .. trace_n .. " instructions")
+    if trace_complete then
         return
     end
 
-    if not in_rom then
-        -- Step through BIOS until we reach ROM area (PC >= 0x08000000)
-        local pc = emu:readRegister("pc")
-        if pc >= 0x08000000 then
-            in_rom = true
-            print("Entered ROM area at PC=0x" .. string.format("%08X", pc) .. " after " .. bios_stepped .. " BIOS steps")
-        else
-            emu:step()
-            bios_stepped = bios_stepped + 1
-            return  -- Don't trace this BIOS instruction
-        end
-    end
-
-    -- Trace instructions in this frame (step up to 1000 per frame for speed)
-    local steps_this_frame = math.min(1000, trace_n - traced)
+    -- Step through instructions in this frame
+    -- In the first frame, this captures BIOS and early ROM init
+    local steps_this_frame = math.min(2000, trace_n - traced)
     for i = 1, steps_this_frame do
         local pc = emu:readRegister("pc")
         local r0 = emu:readRegister("r0")
@@ -83,9 +79,12 @@ local function on_frame()
     if traced >= trace_n then
         file:flush()
         file:close()
+        trace_complete = true
         print("Trace complete: " .. trace_n .. " instructions written to " .. trace_file)
+        return
     end
 end
 
 callbacks:add("frame", on_frame)
-print("Trace started")
+
+print("Trace script loaded - will start tracing from frame 0")

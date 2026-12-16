@@ -54,8 +54,13 @@ def capture_golden(rom_path, frame, mgba_bin, timeout=120):
 
         # Check result
         if result.returncode == 0:
-            # Verify the output file was created
+            # Verify the output file was created — this mGBA build writes the
+            # screenshot path VERBATIM (no .png appended), older builds appended
+            # it; reconcile both behaviors into the canonical .png name.
             if output_path_real.exists():
+                return True, None
+            elif Path(output_path).exists():
+                os.rename(output_path, output_path_real)
                 return True, None
             else:
                 return False, f"Output file not created: {output_path_real}"

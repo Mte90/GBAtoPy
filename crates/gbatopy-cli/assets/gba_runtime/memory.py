@@ -300,7 +300,15 @@ class Memory:
             self.io[b+11] = (ch.control >> 8) & 0xFF
         ch.read_from_memory()
         if ch.enabled and not was_enabled:
-            if ch.is_immediate():
+            # F732 (A): deferred arming — NO synchronous fire for timing=3 channels.
+            # Instead, set a one-shot pending flag that will be consumed at the
+            # next instruction boundary (the game loop's dispatch step) or by the
+            # mixer thread's FIFO.step() path. This keeps the burst off the main
+            # thread so the render HBlank cadence is undisturbed.
+            if ch.is_special():
+                # Only arm timing=3 (special) channels (1 and 2 for audio FIFO)
+                ch.pending_arming = True
+            elif ch.is_immediate():
                 self._dma.start_transfer(channel)
 
     def _handle_timer_write(self, addr: int, value: int):

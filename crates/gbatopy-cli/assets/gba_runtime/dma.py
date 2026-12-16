@@ -79,6 +79,8 @@ class DMAChannel:
         # Formula: per unit = 2 + ws_src + ws_dst (worst-case ROM-subscript defaults)
         # First unit adds non-sequential penalty. See docs/research/opcode-weights.md §5.
         self.pending_stall_cycles: int = 0
+        # F732: pending arming flag for deferred FIFO fire (consumed at next instruction boundary)
+        self.pending_arming: bool = False
     def attach_interrupts(self, interrupts):
         self._interrupts = interrupts
 
@@ -134,13 +136,13 @@ class DMAChannel:
             self._orig_src = self.src_addr
             self._orig_dst = self.dst_addr
             self._orig_count = self.count
-            # Special mode (timing=3) needs pending flag set to fire on trigger.
+            # Special mode (timing=3) needs pending arming flag set to fire on trigger.
             # F512/F513: judge by the INCOMING control — self.control still holds
             # the previous word here, so a fresh channel enabled in one CNT store
             # (exact-timing's 0xB1400001) would otherwise arm nothing. No trigger
             # fires it yet (VBlank-start pending = F513 step 3-ish).
             if ((new_control >> 12) & 0x3) == 3:
-                self.pending = True
+                self.pending_arming = True
         elif not new_enabled:
             self.src_addr = self.mem.io[b] | (self.mem.io[b+1] << 8) | (self.mem.io[b+2] << 16) | (self.mem.io[b+3] << 24)
             self.dst_addr = self.mem.io[b+4] | (self.mem.io[b+5] << 8) | (self.mem.io[b+6] << 16) | (self.mem.io[b+7] << 24)
@@ -148,6 +150,9 @@ class DMAChannel:
 
         self.control = new_control
         self.enabled = new_enabled
+        # F732: clear pending_arming when channel is disabled
+        if not new_enabled and self.pending_arming:
+            self.pending_arming = False
 
     def _write_control_to_memory(self):
         b = self._base() - 0x04000000
@@ -509,10 +514,10 @@ class DMA:
         event — mGBA schedules a unit and re-arms until the count exhausts."""
         ch = self.channels[3]
         ch.read_from_memory()
-        if ch.enabled and not ch.busy and ch.is_special() and ch.pending:
+        if ch.enabled and not ch.busy and ch.is_special() and ch.pending_arming:
             self._do_transfer(ch, max_units=1)
             if not ch.enabled or ch.count == 0:
-                ch.pending = False
+                ch.pending_arming = False
 
     def fifo_a_empty_fire(self):
         """GBATEK §12.4: DMA1 special mode — FIFO A empty trigger."""
@@ -522,13 +527,13 @@ class DMA:
         if not ch.enabled:
             return
         ch.read_from_memory()
-        if ch.enabled and not ch.busy and ch.is_special() and ch.pending:
+        if ch.enabled and not ch.busy and ch.is_special() and ch.pending_arming:
             self._do_transfer(ch)
             # mGBA audio.c: a FIFO-special channel stays armed until the ROM
             # clears the enable bit (dmaSource persists) — repeat-mode audio
             # DMA re-arms per fire; clearing pending here kills the stream.
             if not ch.is_special():
-                ch.pending = False
+                ch.pending_arming = False
 
     def fifo_b_empty_fire(self):
         """GBATEK §12.4: DMA2 special mode — FIFO B empty trigger."""
@@ -538,13 +543,13 @@ class DMA:
         if not ch.enabled:
             return
         ch.read_from_memory()
-        if ch.enabled and not ch.busy and ch.is_special() and ch.pending:
+        if ch.enabled and not ch.busy and ch.is_special() and ch.pending_arming:
             self._do_transfer(ch)
             # mGBA audio.c: a FIFO-special channel stays armed until the ROM
             # clears the enable bit (dmaSource persists) — repeat-mode audio
             # DMA re-arms per fire; clearing pending here kills the stream.
             if not ch.is_special():
-                ch.pending = False
+                ch.pending_arming = False
 
     def fifo_a_step(self):
         if not self._apu:

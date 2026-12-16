@@ -20,8 +20,11 @@ import os
 import sys
 from pathlib import Path
 
-# Threshold: goldens < 200 bytes are considered segfault artifacts
-GOLDEN_SIZE_THRESHOLD = 200
+# Structural check, not a size proxy. A byte threshold rejects genuine uniform frames
+# (golden_redline_frame_60.png is a valid 240x160 image at 199 B) and accepts a large
+# corrupt one. scripts/check/goldens_ok.sh validates structurally; match it here.
+GOLDEN_WIDTH = 240
+GOLDEN_HEIGHT = 160
 
 
 def validate_golden(path: str) -> tuple[bool, str]:
@@ -35,12 +38,12 @@ def validate_golden(path: str) -> tuple[bool, str]:
         
     Validation logic:
         - File must exist
-        - File size must be >= 200 bytes (segfault artifacts are typically 33-507B)
+        - File must parse as a 240x160 PNG (a truncated segfault artifact fails this)
         - PNG signature must be present (\\x89PNG\\r\\n\\x1a\\n)
         - IHDR chunk must show 240x160 dimensions (GBA screen)
         
-    This distinguishes valid small PNGs (e.g., 580B near-black frames) from
-    segfault artifacts that happen to be >200B.
+    A small file is not evidence of corruption: a uniform 240x160 frame compresses to
+    under 200 bytes. Only the structure is checked.
     """
     filepath = Path(path)
     
@@ -48,13 +51,7 @@ def validate_golden(path: str) -> tuple[bool, str]:
         return (False, f"MISSING: {path} not found")
     
     size = filepath.stat().st_size
-    
-    if size < GOLDEN_SIZE_THRESHOLD:
-        return (
-            False,
-            f"INVALID: {path} is {size}B — segfault artifact (<{GOLDEN_SIZE_THRESHOLD}B threshold)"
-        )
-    
+
     with open(filepath, "rb") as f:
         header = f.read(26)
     
@@ -89,6 +86,19 @@ def validate_golden(path: str) -> tuple[bool, str]:
             f"INVALID: {path} is {size}B but dimensions are {width}x{height} — expected 240x160 (GBA screen)"
         )
     
+    # A header alone is not an image. The 33-byte mGBA segfault artifact is exactly
+    # signature + IHDR + CRC with no pixel data, so it passes a header-only check.
+    # Require a complete PNG by its IEND trailer.
+    with open(filepath, "rb") as f:
+        f.seek(max(0, size - 12))
+        trailer = f.read(12)
+
+    if not trailer.endswith(b"IEND\xaeB`\x82"):
+        return (
+            False,
+            f"INVALID: {path} is {size}B but has no IEND chunk — truncated capture, not a complete PNG"
+        )
+
     return (True, f"VALID: {path} is {size}B, 240x160 PNG")
 
 

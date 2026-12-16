@@ -1,0 +1,13 @@
+# Intentional references to absent paths: planned files, documented defects, and
+# scripts documented as removed. One exact path per line.
+# A finding equal to a line here is ignored. Keep genuine stale refs OUT of this list.
+# Planned / documented-defect (see docs/report/agent-support-analysis.md):
+scripts/compare_traces.py
+scripts/verify/compare_traces.py
+scripts/check/docs_anchored.sh
+scripts/nightly/aggregate_nightly.py
+scripts/verify/nightly_t3.sh
+crates/gbatopy-mgba
+# Documented as removed in docs/testing-framework.md (marked "❌ ... Replaced by"):
+scripts/verify/visual_test.py
+scripts/verify_all_roms.py

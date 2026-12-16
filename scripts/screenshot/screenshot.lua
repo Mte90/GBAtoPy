@@ -13,7 +13,7 @@ local target_frame = tonumber(os.getenv("GBATOPY_TARGET_FRAME") or "60")
 callbacks:add("frame", function()
     local current = emu:currentFrame()
     if current >= target_frame then
-        emu:screenshot(name .. ".png")
+        emu:screenshot(name)
         print("Screenshot captured at frame " .. current .. " -> " .. name .. ".png")
         os.exit(0)
     end

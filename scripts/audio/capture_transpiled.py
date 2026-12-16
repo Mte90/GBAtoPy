@@ -2,37 +2,31 @@
 """
 Capture audio from a transpiled GBA ROM Python file and write to WAV.
 
-This script imports a transpiled ROM module, captures audio samples from
-its APU instance, and writes them to a 16-bit stereo WAV file at 44100Hz.
+This script imports a transpiled ROM module and calls its run_transpiled()
+function with audio_capture parameter to capture audio during actual game execution.
 
 Usage:
-    python3 capture_transpiled.py <transpiled.py> <output.wav> [--frames N]
+    python3 capture_transpiled.py <transpiled.py> <output.wav> [--frames N] [--max-instrs N]
 
-The transpiled ROM must have a global `apu_instance` (or `apu`) of type APU
-from gba_runtime.apu. The script will:
+The transpiled ROM must have a global `run_transpiled` function from the game_loop template.
+The script will:
 1. Import the transpiled module
-2. Access its APU instance
-3. Call _generate_samples() in a loop for N frames
-4. Write accumulated samples to WAV as 16-bit stereo 44100Hz
+2. Call run_transpiled(headless=True, frame_limit=N, audio_capture=<output>)
+3. The module's own audio capture mechanism writes the WAV file
 
 Example:
-    python3 capture_transpiled.py /tmp/stripes.py /tmp/stripes_audio.wav --frames 300
+    python3 capture_transpiled.py /tmp/cascade7_audio.py /tmp/cascade7_audio.wav --frames 300
 """
 
 import argparse
-import wave
-import struct
 import sys
-import os
 import importlib.util
 from pathlib import Path
-from typing import Optional
 
 
-# Audio parameters
-SAMPLE_RATE = 44100
-FRAMES_PER_SECOND = 59.73  # GBA frame rate (approx 60)
-SAMPLES_PER_FRAME = int(SAMPLE_RATE / FRAMES_PER_SECOND)  # ~738 samples per frame
+# Audio capture parameters
+DEFAULT_FRAMES = 300  # ~5 seconds of audio
+DEFAULT_MAX_INSTRS = 50000000  # 50M for audio captures (higher than default 10M)
 
 
 def load_transpiled_module(path: Path):
@@ -75,123 +69,68 @@ def load_transpiled_module(path: Path):
         sys.exit(1)
 
 
-def validate_module(module) -> object:
+def validate_module(module) -> bool:
     """
-    Validate that the transpiled module has the required APU instance.
+    Validate that the transpiled module has the required run_transpiled function.
     
     Args:
         module: Imported transpiled ROM module
         
     Returns:
-        APU instance from the module
+        True if validation passes
         
     Raises:
         SystemExit if validation fails
     """
-    # Check for APU instance — codegen uses 'apu_instance' as the global name
-    apu = getattr(module, 'apu_instance', None) or getattr(module, 'apu', None)
-    if apu is None:
-        print("Error: Transpiled module has no 'apu_instance' or 'apu' attribute", file=sys.stderr)
-        print("Hint: The transpiled ROM must expose a global APU instance", file=sys.stderr)
+    # Check for run_transpiled function (the standard entry point from game_loop template)
+    if not hasattr(module, 'run_transpiled'):
+        print("Error: Transpiled module has no 'run_transpiled' function", file=sys.stderr)
+        print("Hint: The transpiled ROM must expose run_transpiled() from the game_loop template", file=sys.stderr)
         sys.exit(1)
     
-    # Validate APU has required methods
-    if not hasattr(apu, '_generate_samples'):
-        print("Error: APU instance has no '_generate_samples' method", file=sys.stderr)
-        sys.exit(1)
-    
-    if not hasattr(apu, 'SAMPLE_RATE'):
-        print("Warning: APU has no SAMPLE_RATE attribute, using default 44100Hz", file=sys.stderr)
-    
-    return apu
+    return True
 
 
-def capture_audio(
-    apu: object,
+def capture_audio_via_builtin(
+    module,
+    output_path: Path,
     num_frames: int,
-    samples_per_frame: int = SAMPLES_PER_FRAME
-) -> bytes:
+    max_instrs: int
+) -> bool:
     """
-    Capture audio samples from APU for a specified number of frames.
+    Capture audio using the transpiled module's built-in audio capture.
+    
+    This calls run_transpiled() with audio_capture parameter, which triggers
+    the module's own audio capture mechanism (game_loop.py:760-767).
     
     Args:
-        apu: APU instance with _generate_samples() method
+        module: Imported transpiled ROM module
+        output_path: Path to write WAV file
         num_frames: Number of frames to capture
-        samples_per_frame: Samples per frame (default: ~738 at 44100Hz)
+        max_instrs: Maximum instructions to execute
         
     Returns:
-        Raw audio bytes (stereo 8-bit unsigned)
+        True if capture succeeded
     """
-    print(f"Capturing {num_frames} frames ({num_frames * samples_per_frame} samples)...")
+    print(f"Capturing {num_frames} frames (max_instrs={max_instrs})...")
+    print(f"Output: {output_path}")
     
-    all_samples = bytearray()
-    
-    for frame in range(num_frames):
-        # Generate samples for this frame
-        # _generate_samples() returns bytes (8-bit unsigned stereo per apu.py)
-        samples = apu._generate_samples(samples_per_frame)
+    try:
+        # Call the module's run_transpiled with audio_capture parameter
+        # This executes the actual game code and captures audio during execution
+        frame_count = module.run_transpiled(
+            headless=True,
+            frame_limit=num_frames,
+            audio_capture=str(output_path),
+            max_instrs=max_instrs
+        )
         
-        if not samples:
-            print(f"Warning: Frame {frame} returned empty samples", file=sys.stderr)
-            continue
-        
-        all_samples.extend(samples)
-        
-        # Progress indicator every 50 frames
-        if (frame + 1) % 50 == 0:
-            print(f"  Frame {frame + 1}/{num_frames} captured")
+        print(f"Capture complete: {frame_count} frames executed")
+        return True
     
-    print(f"Captured {len(all_samples)} bytes of audio data")
-    return bytes(all_samples)
-
-
-def write_wav(path: Path, raw_samples: bytes, framerate: int = SAMPLE_RATE):
-    """
-    Write raw audio samples to a 16-bit stereo WAV file.
-    
-    Args:
-        path: Output WAV file path
-        raw_samples: Raw 8-bit unsigned stereo samples
-        framerate: Sample rate (default: 44100Hz)
-    """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    
-    # Convert 8-bit unsigned to 16-bit signed
-    # 8-bit unsigned: [0, 255] -> 16-bit signed: [-32768, 32767]
-    num_samples = len(raw_samples) // 2  # Stereo = 2 bytes per sample
-    
-    with wave.open(str(path), 'wb') as wav:
-        wav.setnchannels(2)
-        wav.setsampwidth(2)  # 16-bit
-        wav.setframerate(framerate)
-        
-        # Convert and write samples
-        for i in range(num_samples):
-            offset = i * 2
-            left_8bit = raw_samples[offset]
-            right_8bit = raw_samples[offset + 1]
-            
-            # Convert to 16-bit signed
-            left_16bit = (left_8bit - 128) * 256
-            right_16bit = (right_8bit - 128) * 256
-            
-            wav.writeframes(struct.pack('<hh', left_16bit, right_16bit))
-    
-    # Verify output
-    file_size = path.stat().st_size
-    if file_size < 44:
-        print(f"Error: Generated WAV file too small ({file_size} bytes)", file=sys.stderr)
-        sys.exit(1)
-    
-    # Verify RIFF header
-    with open(path, 'rb') as f:
-        header = f.read(4)
-        if header != b'RIFF':
-            print(f"Error: WAV file missing RIFF header", file=sys.stderr)
-            sys.exit(1)
-    
-    print(f"Written {file_size} bytes to {path}")
+    except Exception as e:
+        print(f"Error: Audio capture failed: {e}", file=sys.stderr)
+        return False
 
 
 def main():
@@ -223,14 +162,14 @@ to a 16-bit stereo WAV file at 44100Hz.
     parser.add_argument(
         '--frames',
         type=int,
-        default=300,
-        help='Number of frames to capture (default: 300 = ~5 seconds)'
+        default=DEFAULT_FRAMES,
+        help=f'Number of frames to capture (default: {DEFAULT_FRAMES} = ~5 seconds)'
     )
     parser.add_argument(
-        '--samples-per-frame',
+        '--max-instrs',
         type=int,
-        default=SAMPLES_PER_FRAME,
-        help=f'Samples per frame (default: {SAMPLES_PER_FRAME} at 44100Hz)'
+        default=DEFAULT_MAX_INSTRS,
+        help=f'Maximum instructions to execute (default: {DEFAULT_MAX_INSTRS:,} for audio captures)'
     )
     
     args = parser.parse_args()
@@ -246,26 +185,32 @@ to a 16-bit stereo WAV file at 44100Hz.
     
     # Validate module structure
     print("Validating module structure...")
-    apu = validate_module(module)
+    validate_module(module)
     
-    # Get actual sample rate from APU if available
-    framerate = getattr(apu, 'SAMPLE_RATE', SAMPLE_RATE)
-    print(f"APU sample rate: {framerate}Hz")
+    # Capture audio using the module's built-in audio capture (F638-F2)
+    # This runs the actual game code and captures audio during execution
+    success = capture_audio_via_builtin(
+        module,
+        args.output,
+        args.frames,
+        args.max_instrs
+    )
     
-    # Capture audio
-    raw_samples = capture_audio(apu, args.frames, args.samples_per_frame)
-    
-    if len(raw_samples) == 0:
-        print("Error: No audio samples captured", file=sys.stderr)
+    if not success:
         sys.exit(1)
     
-    # Write WAV file
-    print(f"Writing WAV file: {args.output}")
-    write_wav(args.output, raw_samples, framerate)
+    # Verify output
+    if not args.output.exists():
+        print("Error: Capture succeeded but output file not created", file=sys.stderr)
+        sys.exit(1)
+    
+    file_size = args.output.stat().st_size
+    if file_size < 44:
+        print(f"Error: Generated WAV file too small ({file_size} bytes)", file=sys.stderr)
+        sys.exit(1)
     
     # Report success
-    file_size = args.output.stat().st_size
-    duration_secs = len(raw_samples) / (framerate * 2)  # 2 bytes per stereo sample
+    duration_secs = args.frames / 59.73  # GBA frame rate
     
     print('=' * 50)
     print("CAPTURE COMPLETE")
@@ -274,8 +219,7 @@ to a 16-bit stereo WAV file at 44100Hz.
     print(f"File size:    {file_size} bytes")
     print(f"Duration:     {duration_secs:.2f} seconds")
     print(f"Frames:       {args.frames}")
-    print(f"Sample rate:  {framerate}Hz")
-    print(f"Format:       16-bit stereo WAV")
+    print(f"Format:       16-bit stereo WAV (via module's built-in capture)")
     print('=' * 50)
     
     sys.exit(0)

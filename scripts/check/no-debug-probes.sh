@@ -33,6 +33,9 @@ for f in crates/gbatopy-cli/assets/gba_runtime/*.py crates/gbatopy-cli/assets/te
     files+=("$f")
 done
 
+# Optional extra paths (used by gates_selftest.sh to feed a known-bad fixture).
+files+=("$@")
+
 violations=0
 for f in "${files[@]}"; do
     [[ -f "$f" ]] || continue

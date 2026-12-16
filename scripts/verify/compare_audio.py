@@ -254,15 +254,24 @@ Exit codes:
         sys.exit(0)
     
     passed = metrics['diff_percentage'] < args.threshold
-    status = "PASS" if passed else "FAIL"
+    if passed and metrics['transpiled_content'] < MIN_CONTENT_PCT and metrics['golden_content'] >= MIN_CONTENT_PCT:
+        # F662: a silent transpiled stream vs an audible golden is measured
+        # silence, not agreement — the pure mean-diff passes any quiet golden.
+        status = "INCONCLUSIVE"
+    else:
+        status = "PASS" if passed else "FAIL"
     
     print('-' * 50)
     print(f"Threshold:    {args.threshold}%")
     print(f"Status:       {status}")
     print('=' * 50)
     
-    if passed:
-        print(f"PASS: {args.golden.name} ({metrics['diff_percentage']:.2f}% < {args.threshold}%)")
+    if status == "INCONCLUSIVE":
+        print(f"INCONCLUSIVE: {args.golden.name} (transpiled stream silent {metrics['transpiled_content']:.2f}% vs golden {metrics['golden_content']:.2f}% — measured silence, not agreement)")
+        print('=' * 50)
+        sys.exit(3)
+    elif passed:
+        print(f"PASS: {args.golden.name} ({metrics['diff_percentage']:.2f}% < {args.threshold}%, transpiled content {metrics['transpiled_content']:.2f}%)")
         print('=' * 50)
         sys.exit(0)
     else:

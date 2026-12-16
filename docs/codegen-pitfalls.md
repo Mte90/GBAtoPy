@@ -157,3 +157,28 @@ Catalogue of codegen bugs fixed across sessions.
 **Files:** crates/gbatopy-disasm/src/cfg.rs
 
 **Related lesson (gates):** `scripts/verify/tiers.sh` contained two independent silent failures found on 2026-11-18 — `PROJECT_ROOT` one `..` short (pytest ran from the wrong directory) and `((pass_count++))` under `set -e` (an arithmetic command whose value is 0 has exit status 1, so T2 exited after the first of eight ROMs). A gate that silently does nothing is worse than no gate, because it is trusted.
+
+## 21. Unpredictable Things Class (GBATEK edge rules)
+
+**Symptom:** The transpiler silently diverges from hardware on a small set of edge cases because the rules are marked 'unpredictable' by GBATEK and thus never implemented.
+
+**Root cause:** GBATEK's "Unpredictable Things" section (problemkaputt.de/gbatek.htm, lines 6786–6892) identifies hardware behaviors that are difficult to emulate precisely. Our runtime implements none of these rules, relying on approximations or ignoring them entirely. The source is the GBATEK section; the audit (`/tmp/gbatopy/gbatekaudit/AUDIT.md`) documents our implementation status.
+
+**Live instances:**
+
+1. **STRB byte-write duplication:** Byte writes (STRB) to BG/VRAM and Palette must duplicate to BOTH bytes of the 16-bit halfword (`[addr & ~1] = data*0x101`). Byte writes to OAM and OBJ must be IGNORED (hardware leaves content unchanged). Our `write_u8` writes a single byte to all four regions (memory.py:943–963). Exposure: HIGH for BG/VRAM (tile editing, pixel writes, palette manipulation).
+
+2. **Invalid tile numbers:** Out-of-range tile numbers in Text-mode BG must render as vertically-striped tiles filled with the 16-bit BG Map entry value. Our renderer mirror-wraps into VRAM (`& 0x17FFF`, memory.py:490) and renders whatever data the wrap lands on (ppu.py:2808–2824). Exposure: LOW (only when a ROM uses overflow tile numbers with non-zero char base).
+
+3. **SRAM 16/32-bit width:** 16-bit SRAM read must return `byte * 0x0101`, 32-bit `byte * 0x01010101`. 16/32-bit writes must change only ONE byte. Our `read_u16`/`read_u32` fallbacks return 2/4 different bytes (memory.py:735–752, 851–866); `write_u16`/`write_u32` decompose into `write_u8` which writes 2/4 bytes (memory.py:965–970). Exposure: LOW (save-data code uses 8-bit stores; 16/32-bit SRAM access is rare).
+
+**Partial approximations (low exposure):**
+- Open-bus prefetch: We use a last-value byte model instead of GBATEK's `WORD = [$+8]` ARM/alignment-dependent fragment rules (memory.py:80, 607).
+- BIOS read protection: No PC-in-BIOS check; BIOS is a near-zero stub (memory.py:586–590, 47, 97–100).
+- Unused-IO reads: Return 0, which matches GBATEK's "returns zero" for readable unused I/O (memory.py:540–542).
+
+**Design choice:** BIOS is mirrored across 0x00000000–0x01FFFFFF (memory.py:496–497) despite GBATEK saying BIOS is NOT mirrored (that region is unused/open-bus). This is a common, defensible emulation simplification (makes small-address reads safe) — flagged for docs only.
+
+**Status:** PARKED. These rules are not correctness bugs per se (low exposure), but they represent a class of silent divergence where the transpiler and hardware differ on edge cases. The GBATEK section is the authoritative source; the audit is the implementation status. Any future fixes must address the specific rule instances above, not add new ones.
+
+**Files:** `crates/gbatopy-cli/assets/gba_runtime/memory.py:943–974`, `ppu.py:2808–2824`, `memory.py:634–636, 735–752, 851–866, 965–970`.

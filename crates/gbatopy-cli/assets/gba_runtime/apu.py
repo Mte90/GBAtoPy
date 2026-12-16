@@ -283,13 +283,40 @@ class FIFO:
         self.volume_left = 0
         self.volume_right = 0
         self._dma = None  # Reference to DMA controller for FIFO trigger
+        # Byte consumption tracker: how many 16-bit samples consumed from current 32-bit word
+        # 0 = first 16-bit sample, 1 = second 16-bit sample, 2 = word complete
+        self._sample_count = 0
+        self._current_word = None
+        # Pending 16-bit sample waiting to be paired into a 32-bit word
+        self._pending_sample = None
 
     def write(self, value: int):
-        """Write a 32-bit word to FIFO (hardware uses 32-bit samples).
+        """(Legacy interface — see write_word.)"""
+        self.write_word(value)
+
+    def write_word(self, value: int):
+        """Write to the FIFO: the full 32-bit word = FOUR 8-bit samples (GBATEK §18.5).
         
-        DMA writes 4 bytes per FIFO word. We store complete words.
+        The dispatch may deliver the ROM's FIFO write as one 32-bit value or as
+        byte-wise writes (the address range 0x040000A0-A3): the byte path
+        accumulates little-endian until the word completes, then the word enters
+        the queue as ONE unit. The samples are consumed by step() in the
+        little-endian byte order.
         """
-        self.data.append(value & 0xFFFFFFFF)
+        if not hasattr(self, '_byte_acc'):
+            self._byte_acc = 0
+            self._byte_n = 0
+        if value > 0xFF:
+            # A 16/32-bit delivery: the word enters the queue directly
+            self.data.append(value & 0xFFFFFFFF)
+        else:
+            # A byte-wise delivery: accumulate little-endian until the word completes
+            self._byte_acc |= (value & 0xFF) << (self._byte_n * 8)
+            self._byte_n += 1
+            if self._byte_n >= 4:
+                self.data.append(self._byte_acc)
+                self._byte_acc = 0
+                self._byte_n = 0
 
     def attach_dma(self, dma):
         """Attach DMA controller for FIFO empty trigger."""
@@ -315,29 +342,58 @@ class FIFO:
         return 0x80808080  # Silence (128-centered 16-bit word)
 
     def step(self, sample_rate: int) -> int:
-        """Generate one sample from FIFO.
+        """Generate one 8-bit sample from the FIFO (the GBATEK truth).
         
-        Drains 1 word per call (at sample_rate Hz). The DMA refills
-        the FIFO when it drops below 4 words, at the SOUNDCNT_H timer rate.
+        Hardware (GBATEK §18.5): the sound FIFO stores 32-bit words, each
+        containing FOUR 8-bit samples (the DACs are 8-bit, one MONO channel
+        per FIFO — A and B are separate). The word's bytes are consumed in
+        little-endian order: byte 0 (the first sample), then 1, 2, 3;
+        the word pops from the queue after the 4th byte.
+        
+        F732 (B): level-based refill — fire when len(self.data) < 4,
+        even on the EMPTY queue. This ensures the DMA refills the FIFO
+        on the mixer thread, not inside the MMIO write path.
+        
+        Returns the sample centered at 0 (the byte minus 128: range -128..127).
         """
         if not self.enabled:
-            return 0
+            return 0  # Silence
 
-        self._timer += 1
-        if self._timer >= self._timer_period and self.data:
-            self._timer = 0
-            return self.read()
-
-        # mGBA audio.c GBAAudioSampleFIFO: refill is evaluated at every sample
-        # tick while the channel is armed — the empty FIFO must pull its first
-        # fill here; a fire-at-read-only design never triggers from empty.
-        if not self.data and self._dma is not None and self._dma._apu is not None:
+        # F732 (B): level-based fire — refill when < 4 samples remain.
+        # This fires even when the queue is EMPTY, triggering the DMA to
+        # refill with new data. The fire's own guards (enabled/pending)
+        # prevent double-firing.
+        if len(self.data) < 4 and self._dma is not None:
             if self is self._dma._apu.fifo_a:
                 self._dma.fifo_a_empty_fire()
             elif self is self._dma._apu.fifo_b:
                 self._dma.fifo_b_empty_fire()
 
-        return 0
+        self._timer += 1
+        if self._timer >= self._timer_period:
+            self._timer = 0
+            
+            # Need a new word? (4 samples per word)
+            if self._sample_count >= 4:
+                if self.data:
+                    self._current_word = self.data.popleft()
+                    self._sample_count = 0
+                else:
+                    self._current_word = 0x80808080  # Silence word (128-centered bytes)
+                    self._sample_count = 0
+            elif self._current_word is None and self.data:
+                # Initialize _current_word from the first data item
+                self._current_word = self.data.popleft()
+                self._sample_count = 0
+            
+            # Return the next 8-bit sample: the byte at _sample_count (little-endian order)
+            if self._sample_count < 4 and self._current_word is not None:
+                sample = (self._current_word >> (self._sample_count * 8)) & 0xFF
+                self._sample_count += 1
+                return sample - 128  # center at 0
+
+            # Fallback: return 0 (silence)
+            return 0
 
 
 class APU:
@@ -539,9 +595,12 @@ class APU:
             # SOUNDCNT_X: master enable (bit 7) + channel active status (bits 0-3, read-only)
             self.master_enable = bool(value & 0x80)
         elif 0x040000A0 <= addr <= 0x040000A3:
-            self.fifo_a.write(value & 0xFF)
+            # FIFO A: the full 32-bit word enters the queue as ONE unit (GBATEK §18.5:
+            # four 8-bit samples per word; the dispatch may deliver byte/16/32-bit
+            # writes — the FIFO accumulates the bytes until the word completes)
+            self.fifo_a.write_word(value)
         elif 0x040000A4 <= addr <= 0x040000A7:
-            self.fifo_b.write(value & 0xFF)
+            self.fifo_b.write_word(value)
         elif 0x04000090 <= addr <= 0x0400009F:
             offset = addr - 0x04000090
             self.wave_ram[self.wave_bank][offset % 32] = value & 0xFF

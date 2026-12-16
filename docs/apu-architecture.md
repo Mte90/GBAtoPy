@@ -164,6 +164,7 @@ python3 scripts/check_swi_dispatch.py
 - **Sound registers are write-only.** `read_register()` always returns 0. Channel status bits in SOUNDCNT_X are not tracked.
 - **SOUNDCNT_H pan/ratio bits partially ignored.** FIFO pan and PSG/FIFO ratio fields are not fully implemented — FIFO channels get max volume on both L/R.
 - **Single `_audio_worker` method.** `apu.py` contains one `_audio_worker` definition at line 592. The previous duplicate-claim was stale.
+- **FIFO size + special-DMA trigger.** FIFO = 8 × 32-bit words = 32 bytes = 32 8-bit samples (`apu.py:270-299`). Special-mode DMA1/2 refills when empty (tonc ch14:104-108). Our `fifo_a/b_empty_fire` path (`dma.py:533+`) handles this. Cite: tonc ch14 + our code.
 - **Numba JIT is optional.** The `njit` decorator falls back to pure Python if numba is not installed. No performance impact on correctness.
 - **No BIOS wave RAM initialization.** The BIOS normally loads a default wave pattern; the transpiler starts with zeroed wave RAM.
 

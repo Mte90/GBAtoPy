@@ -50,3 +50,9 @@ mgba/
 
 ./docs/lanes
 ./docs/WORKPLAN*
+
+# cargo-fuzz output
+crates/gbatopy-disasm/fuzz/target/
+
+# Transpile cache
+.transpile-cache/
