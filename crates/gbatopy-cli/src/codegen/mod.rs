@@ -234,6 +234,7 @@ pub fn generate_python_code(
         &format!("{}/assets/gba_runtime/save_state.py", manifest_dir),
         &format!("{}/assets/gba_runtime/hooks.py", manifest_dir),
         &format!("{}/assets/gba_runtime/serial.py", manifest_dir),
+        &format!("{}/assets/gba_runtime/gpio.py", manifest_dir),
     ];
 
     // Optional modules - included based on feature flags (using manifest_dir from above)
@@ -297,6 +298,8 @@ pub fn generate_python_code(
     code.push_str("memory = Memory()\n");
     code.push_str("ppu_instance = PPU(memory)\n");
     code.push_str("memory.attach_ppu(ppu_instance)\n");
+    code.push_str("gpio_instance = GpioRtc(memory)\n");
+    code.push_str("memory.attach_gpio(gpio_instance)\n");
     code.push_str("hook_manager = HookManager()\n");
     code.push_str("memory.attach_hook_manager(hook_manager)\n");
 

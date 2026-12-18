@@ -382,7 +382,12 @@ fi
 # 27. agbrs/agb (Rust GBA framework examples - codegen stress test)
 # 30+ examples testing affine transforms, DMA effects, sprites, audio, saving.
 # License: MPL-2.0
+# NOTE: These ROMs are BUILT from source (agbrs/agb clone + build-std + agb-gbafix), NOT downloaded.
+# The download script references the source repo, but the actual .gba files must be built separately.
 echo -e "\n${GREEN}[27/29] agbrs/agb examples (Rust framework)${NC}"
+echo -e "  ${YELLOW}NOTE: agb_* ROMs are BUILT from source, not downloaded.${NC}"
+echo -e "  Recipe: git clone https://github.com/agbrs/agb + build-std + agb-gbafix${NC}"
+echo -e "  Built ROMs should be placed in $ROMS_DIR manually or via build script${NC}"
 if [ -d "$SOURCES_DIR/agb-examples" ] && [ "$(ls -A $SOURCES_DIR/agb-examples 2>/dev/null)" ]; then
     echo -e "  ${GREEN}Already exists, skipping${NC}"
 else

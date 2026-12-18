@@ -72,7 +72,7 @@ def main():
         return 1
     counts, marginals = sweep_counts(data)
 
-    header = workplan_path.read_text()[:4000]  # the record line lives in the header block
+    header = workplan_path.read_text()[:8000]  # the record line + the marginal list live in the header block (grown with the 164-ROM suite)
     m = re.search(
         r"\*\*Record:\*\* \*\*(\d+) PASS / (\d+) MARGINAL / (\d+) FAIL / (\d+) (?:FAIL / )?INCONCLUSIVE\*\* — `([a-z0-9_]+)`",
         header,

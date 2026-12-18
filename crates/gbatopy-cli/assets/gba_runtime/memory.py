@@ -93,6 +93,7 @@ class Memory:
         self._serial: Optional[object] = None
         self._input: Optional[object] = None
         self._interrupts: Optional[object] = None
+        self._gpio: Optional[object] = None
 
         self.bios[0x00] = 0xEA
         self.bios[0x01] = 0x00
@@ -134,6 +135,9 @@ class Memory:
 
     def attach_interrupts(self, irq):
         self._interrupts = irq
+
+    def attach_gpio(self, gpio):
+        self._gpio = gpio
 
     def attach_hook_manager(self, hook_manager):
         """Attach HookManager for debug hooks."""
